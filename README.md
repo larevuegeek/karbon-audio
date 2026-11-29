@@ -1,0 +1,174 @@
+# Karbon Audio
+
+Pure Rust hi-fi audio engine: format probing, decoding, tag reading and writing, bit-perfect playback and streaming transcoding, with **zero codec dependencies**. Part of the Karbon ecosystem.
+
+> Status: pre-release. The API is being stabilised before the first publication on crates.io.
+
+## Formats
+
+| Family | Decoded |
+|---|---|
+| Lossless | FLAC (native, raw, Ogg, MP4, CAF, Matroska), ALAC (MP4, CAF, Matroska), APE (Monkey's Audio), WavPack (lossless and hybrid, native and Matroska), TTA (native and Matroska), WMA Lossless, WAV/RF64/Wave64/AIFF/AIFC/AU PCM, G.711 A-law/µ-law |
+| Lossy | MP1/MP2/MP3, Musepack SV7/SV8, AAC-LC, HE-AAC v1/v2 (SBR, PS), raw ADTS/ADIF, Vorbis/Opus/AAC/AC-3/DTS/MP3 in Matroska/WebM, AAC/AC-3/MP3 in CAF, Vorbis, Opus (SILK, CELT, hybrid, FEC), Speex (narrowband to ultra-wideband, intensity stereo), AMR-NB and AMR-WB (.amr, .awb, 3GP), WMA v1/v2/Pro/Voice |
+| Surround | AC-3, E-AC-3 (also SPDIF in WAV and MP4), DTS Core, XCh, XXCh, X96, XBR, **DTS-HD Master Audio (XLL, bit-exact)**, DTS:X core layers, DTS Express (LBR), DTS-CD hidden in WAV |
+| DSD | DSF, DFF, **DST** (compressed DFF), **SACD ISO** (stereo and multichannel areas), WavPack DSD |
+
+Every decoder is validated against Symphonia and/or FFmpeg (used as test references only, never linked): lossless formats are bit-identical, lossy formats are equivalent (SNR ≥ 90 dB, usually above 120 dB).
+
+## Tags and metadata
+
+| Tag format | Files |
+|---|---|
+| ID3v2.2/2.3/2.4, ID3v1, APEv2 | MP3, AAC, APE, WavPack, TTA, Musepack, DTS, AC-3; ID3v2 also in WAV, AIFF, DSF, DFF and in front of FLAC |
+| Vorbis comments, FLAC pictures | FLAC, Ogg Vorbis, Opus, Speex, Ogg FLAC |
+| iTunes `ilst` | M4A, M4B, MP4, 3GP |
+| ASF attributes | WMA |
+| RIFF `INFO`, AIFF text chunks, DFF `DIIN`, CAF `info` | WAV, RF64, AIFF, DFF, CAF |
+| Matroska tags and attachments | MKA, MKV, WebM |
+| Scarlet Book text | SACD ISO (album and per-track titles) |
+
+Fields share one model (`TagKey`: title, artists, album, numbers, dates, MusicBrainz ids, ReplayGain…); anything else keeps its native name. Pictures are not loaded until asked for. Only metadata areas are read, in 64 KiB windows, which keeps scanning fast on network shares. Validated against ffprobe on a real library (thousands of files, all fields identical).
+
+Writing covers the same formats (SACD images are read-only). It replaces the fields the model understands and copies back everything else untouched (ratings, private frames, chapters, binary atoms, unknown chunks). Tags are rewritten in place when they fit in the old space and its padding; otherwise the file is rewritten atomically (temporary file, then rename) with 4 KiB of padding, so the next edit is in place. Audio bytes are never re-encoded: decoded audio is checked identical before and after on copies of the same library.
+
+## Playback and transcoding
+
+- **Output:** WASAPI exclusive/shared (Windows), ALSA loaded at runtime (Linux, works in headless Docker), CoreAudio (macOS). Bit-perfect when the device accepts the native format, automatic fallback otherwise.
+- **DSD:** native DoP output, or automatic DSD → PCM conversion.
+- **Player:** play, pause, resume, seek, a queue with stable ids (SACD tracks included), repeat modes, gapless transitions. A lock-free ring buffer (10 s by default) sits between a decoding thread and the output thread; the next queued track is opened ahead and read fully into memory (512 MiB budget), so a slow NAS never interrupts playback. Optional ReplayGain (track, album, smart), instant software volume with ramp, and our own resampler (three qualities, up to ≈ 150 dB) when the card refuses a rate in exclusive mode. Neutral settings stay bit-perfect; otherwise TPDF dither.
+- **No gaps, no pops:**
+  - DoP never stops: a 100 ms DSD-silence preroll lets the DAC lock, pause sends DSD silence with continuous markers, and consecutive DSD tracks share one stream;
+  - PCM pause, seek and stop use 5 ms micro-fades;
+  - optional equal-power crossfade (5 s, skipped within an album, PCM only).
+- **Integration:** `AudioPlayer` is a `Clone + Send + Sync` handle. Events come through subscriptions that can be read without waiting, with a timeout or with `.await`, under any async runtime. `serde` support is optional.
+- **Library:** a parallel, cancellable `LibraryScanner` skips unchanged files and yields one `LibraryTrack` per track, with the usual library-cache columns (title, artists, album, numbers, year, genre, duration, bitrate, format, MIME type, size, extra tags, cover). SACD images are expanded per track.
+- **HTTP streaming:** `open_stream` serves browser-friendly files as they are, with `Content-Length` and range support, and transcodes everything else (DSD, SACD, APE, WavPack, ALAC…) to FLAC on the fly. Rate and depth limits are optional.
+- **Transcoder:** a `Read` stream (ready for HTTP) to FLAC or WAV, with an in-house FLAC encoder, polyphase resampler, DSD → PCM and TPDF dither. Same-format transcoding is bit-perfect.
+
+## Cargo features
+
+Probing, decoding, tags, metadata and the library scanner are always compiled. The rest is optional; everything except `serde` is enabled by default:
+
+| Feature | Provides |
+|---|---|
+| `transcode` | `transcoder`, `encoder` (FLAC, WAV), `resampler`, DSD → PCM, `streaming` (HTTP) |
+| `output` | `output`: WASAPI, ALSA, CoreAudio, DoP (the only external dependency, `windows-sys`, is Windows-only) |
+| `player` | `player`: queue, gapless, seek, crossfade (enables `output` and `transcode`) |
+| `serde` (off by default) | `Serialize`/`Deserialize` on public data types: player status, events and queue, tags, metadata, library records |
+
+A headless server can skip the sound card code:
+
+```toml
+karbon-audio = { version = "0.1", default-features = false, features = ["transcode"] }
+```
+
+## Example
+
+```rust
+use karbon_audio::decoder::{DecoderOptions, open_audio_decoder};
+
+fn main() -> std::io::Result<()> {
+    let mut decoder = open_audio_decoder("track.flac", DecoderOptions::default())?;
+    let spec = decoder.spec();
+    println!("{} Hz, {} channels, {:?}", spec.sample_rate, spec.channels, spec.format);
+    while let Some(block) = decoder.next_block()? {
+        // Planar buffers, one per channel: `int_plane`, `float_plane` or `dsd_plane`.
+        let left = block.int_plane(0);
+        let _ = (block.frames, left);
+    }
+    Ok(())
+}
+```
+
+Files holding several tracks (SACD images: stereo and multichannel areas) are listed with `list_audio_tracks` and opened track by track with `open_audio_track`; an ordinary file has a single track, `TrackId::WHOLE`.
+
+```rust
+use karbon_audio::decoder::{DecoderOptions, list_audio_tracks, open_audio_track};
+
+for track in list_audio_tracks("disc.iso")? {
+    // `track.id` prints as "stereo/3" or "multichannel/3" and parses back.
+    let decoder = open_audio_track("disc.iso", track.id, DecoderOptions::default())?;
+    println!("{} : {} channels, {:?} frames", track.id, track.channels, decoder.total_frames());
+}
+```
+
+Tags and audio properties in one read:
+
+```rust
+use karbon_audio::metadata::read_metadata;
+use karbon_audio::tags::load_picture;
+
+let metadata = read_metadata("track.m4a")?;
+let tags = &metadata.tags;
+println!("{:?} — {:?} ({:?})", tags.artist(), tags.title(), metadata.properties.duration());
+if let Some(cover) = tags.front_cover() {
+    let jpeg = load_picture(&mut std::fs::File::open("track.m4a")?, cover)?;
+}
+// SACD tracks: read_track_metadata("disc.iso", "stereo/3".parse()?)
+
+// Writing: read, edit, write.
+use karbon_audio::tags::{TagKey, WriteOptions, read_tags, write_tags};
+let mut tags = read_tags("track.flac")?;
+tags.set(TagKey::Title, "New title");
+write_tags("track.flac", &tags, &WriteOptions::default())?;
+```
+
+## Integration
+
+`use karbon_audio::prelude::*;` brings in everything below. The full guide is in [docs/integration.md](docs/integration.md) (in French), and a runnable example lives in [examples/integration.rs](examples/integration.rs).
+
+```rust
+use karbon_audio::prelude::*;
+
+// Library: records arrive on the caller's thread, ready for batched inserts.
+let scanner = LibraryScanner::new().skip_unchanged(|stamp| db_knows(stamp.path, stamp.size, stamp.modified));
+let summary = scanner.scan("/music", |event, progress| {
+    if let ScanEvent::Track(track) = event {
+        insert(&track);
+    }
+});
+
+// HTTP: as-is when the browser can play it, FLAC otherwise.
+let stream = open_stream(&track, &StreamOptions::default())?;   // Read + Send
+let (mime, length) = (stream.mime_type(), stream.content_length());
+
+// Player: one shared handle, a queue with ids, events by subscription.
+let player = AudioPlayer::with_options(PlayerOptions::default())?;
+let ids = player.play_all(&album, 0)?;              // paths, &LibraryTrack or TrackRef
+let mut events = player.subscribe();
+while let Some(event) = events.next().await {
+    println!("{event:?}");
+}
+```
+
+## Command-line tool
+
+```sh
+cargo run --release -- --list-devices
+cargo run --release -- --play track.dsf --exclusive
+cargo run --release -- --transcode track.dsf track.flac --rate 88200 --bits 24
+cargo run --release -- --inspect track.mp3
+```
+
+Development benches (Symphonia comparison, FFmpeg comparison) are behind the `compare-symphonia` feature; see [docs/decodage.md](docs/decodage.md).
+
+## Platforms
+
+Tested on Windows (x86_64), Linux x86_64 and Linux ARM64 (Docker). macOS compiles but has not been run yet.
+
+## Tests
+
+```sh
+cargo test --release
+cargo test --release --features compare-symphonia
+# Public corpus: download it first (tests/audio-corpus/fetch.ps1), then
+cargo test --release public_ -- --include-ignored
+```
+
+## Documentation
+
+Detailed documentation (in French) lives in [docs/](docs/README.md): formats, codecs, implementation notes, results and table provenance.
+
+## License
+
+To be decided before the first release. Some numeric tables were extracted from FFmpeg's data files (LGPL 2.1+, no code copied); their provenance is listed in [docs/decodage.md](docs/decodage.md#provenance-des-tables-numériques). The Musepack and Speex decoders are ports of libmpcdec and libspeex (BSD licenses), the AMR decoders a port of opencore-amr (Apache License 2.0, text in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)); see [NOTICE](NOTICE).

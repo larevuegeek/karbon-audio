@@ -1,0 +1,225 @@
+//! Flux d'une piste pour une réponse HTTP : le fichier tel quel quand le client sait le
+//! lire, transcodé en FLAC (ou WAVE) sinon. Le flux est un `Read + Send` avec son type
+//! MIME et, pour un fichier servi tel quel, sa taille (requêtes `Range` possibles).
+
+use crate::analyser::read_audio_analysis_from;
+use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_track};
+use crate::library::TrackRef;
+use crate::source::codec::AudioCodec;
+use crate::source::format::{AudioFileFormat, AudioFormatResult};
+use crate::source::mime_type;
+use crate::transcoder::{TranscodeContainer, TranscodeOptions, Transcoder};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+
+/// Forme du flux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StreamFormat {
+    /// Le fichier tel quel si un navigateur le lit (FLAC et WAVE jusqu'à 24 bits, MP3,
+    /// AAC en MP4, Vorbis et Opus en Ogg) dans les limites demandées, FLAC sinon.
+    #[default]
+    Auto,
+    /// Le fichier tel quel, sans regarder son contenu ; refusé pour une piste d'image SACD.
+    Original,
+    Flac,
+    Wav,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StreamOptions {
+    pub format: StreamFormat,
+    /// Fréquence maximale ; au-delà, rééchantillonné vers la plus haute de la même famille
+    /// (176,4 kHz → 88,2 kHz sous une limite de 96 kHz).
+    pub max_sample_rate: Option<u32>,
+    /// Profondeur maximale des entiers transcodés (16 pour économiser le débit).
+    pub max_bits: Option<u8>,
+    /// Position de départ en secondes (lecture reprise côté client) ; un fichier servi tel
+    /// quel commence toujours au début (le client utilise alors `Range`), donc en `Auto`,
+    /// un départ non nul impose le transcodage.
+    pub start_seconds: f64,
+}
+
+enum Body {
+    File(File),
+    Transcoded(Box<Transcoder>),
+}
+
+/// Flux prêt à être envoyé ; lu par blocs (`Read`), depuis un thread bloquant d'un
+/// serveur asynchrone.
+pub struct AudioStream {
+    body: Body,
+    mime_type: &'static str,
+    content_length: Option<u64>,
+    spec: AudioSpec,
+    duration_seconds: Option<f64>,
+}
+
+impl AudioStream {
+    /// En-tête `Content-Type`.
+    pub fn mime_type(&self) -> &'static str {
+        self.mime_type
+    }
+
+    /// En-tête `Content-Length` : taille du fichier servi tel quel, `None` pour un flux
+    /// transcodé (envoyé par morceaux).
+    pub fn content_length(&self) -> Option<u64> {
+        self.content_length
+    }
+
+    pub fn is_transcoded(&self) -> bool {
+        matches!(self.body, Body::Transcoded(_))
+    }
+
+    /// Forme du signal envoyé (après transcodage) ; DSD pour un fichier DSD servi tel quel.
+    pub fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    /// Durée restante, si elle est connue.
+    pub fn duration_seconds(&self) -> Option<f64> {
+        self.duration_seconds
+    }
+
+    /// Fichier servi tel quel, pour une requête `Range` : se placer au début de la plage
+    /// puis lire sa longueur (`Read::take`).
+    pub fn seek_bytes(&mut self, offset: u64) -> io::Result<()> {
+        match &mut self.body {
+            Body::File(file) => file.seek(SeekFrom::Start(offset)).map(drop),
+            Body::Transcoded(_) => Err(io::Error::new(io::ErrorKind::Unsupported, "Flux transcodé : pas d'accès par plage d'octets")),
+        }
+    }
+}
+
+impl Read for AudioStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match &mut self.body {
+            Body::File(file) => file.read(buffer),
+            Body::Transcoded(transcoder) => transcoder.read(buffer),
+        }
+    }
+}
+
+/// Ouvre le flux d'une piste (un chemin, une fiche de bibliothèque, une piste de SACD).
+pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::Result<AudioStream> {
+    let TrackRef { path, track } = track.into();
+    let mut file = File::open(&path)?;
+    let file_size = file.metadata()?.len();
+    if options.format == StreamFormat::Original && track != TrackId::WHOLE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Piste d'image SACD : seul un flux transcodé peut la servir"));
+    }
+    let analysis = read_audio_analysis_from(&mut file)?;
+    let format = match analysis.format {
+        AudioFormatResult::Detected(format) | AudioFormatResult::Candidate(format) => format,
+        _ => AudioFileFormat::Unknown,
+    };
+    file.seek(SeekFrom::Start(0))?;
+    let mut decoder = open_audio_track(&path, track, DecoderOptions::default())?;
+    let spec = decoder.spec();
+    let duration = |frames: Option<u64>, rate: u32| frames.filter(|_| rate > 0).map(|frames| frames as f64 / f64::from(rate));
+
+    let original = match options.format {
+        StreamFormat::Original => true,
+        StreamFormat::Auto => {
+            track == TrackId::WHOLE
+                && options.start_seconds <= 0.0
+                && browser_playable(format, analysis.codec, spec)
+                && options.max_sample_rate.is_none_or(|max| spec.sample_rate <= max)
+                && options.max_bits.is_none_or(|max| matches!(spec.format, SampleFormat::Int { bits } if bits <= max) || spec.format == SampleFormat::Float)
+        }
+        StreamFormat::Flac | StreamFormat::Wav => false,
+    };
+    if original {
+        return Ok(AudioStream {
+            body: Body::File(file),
+            mime_type: mime_type(format, analysis.codec),
+            content_length: Some(file_size),
+            spec,
+            duration_seconds: duration(decoder.total_frames(), spec.sample_rate),
+        });
+    }
+    drop(file);
+
+    if options.start_seconds > 0.0 {
+        let frame = (options.start_seconds * f64::from(spec.sample_rate)) as u64;
+        let start = decoder.seek(frame)?;
+        decoder = Box::new(StartedAt { inner: decoder, start });
+    }
+    let container = if options.format == StreamFormat::Wav { TranscodeContainer::Wav } else { TranscodeContainer::Flac };
+    let mut transcode = TranscodeOptions::new(container);
+    transcode.sample_rate = target_rate(spec, options.max_sample_rate);
+    let source_bits = match spec.format {
+        SampleFormat::Int { bits } => bits,
+        _ => 24,
+    };
+    // Les navigateurs ne lisent pas le FLAC 32 bits : 24 au plus.
+    transcode.bits = Some(source_bits.min(24).min(options.max_bits.unwrap_or(24)).max(8));
+    let remaining = decoder.total_frames();
+    let transcoder = Transcoder::new(decoder, transcode)?;
+    let output = AudioSpec { sample_rate: transcoder.sample_rate(), channels: spec.channels, format: SampleFormat::Int { bits: transcoder.bits() } };
+    Ok(AudioStream {
+        body: Body::Transcoded(Box::new(transcoder)),
+        mime_type: container.mime_type(),
+        content_length: None,
+        spec: output,
+        duration_seconds: duration(remaining, spec.sample_rate),
+    })
+}
+
+/// Fichier qu'un navigateur courant lit sans aide.
+pub fn browser_playable(format: AudioFileFormat, codec: AudioCodec, spec: AudioSpec) -> bool {
+    let pcm_up_to_24 = matches!(spec.format, SampleFormat::Int { bits } if bits <= 24);
+    match format {
+        AudioFileFormat::Flac | AudioFileFormat::Wave => pcm_up_to_24,
+        AudioFileFormat::MpegAudio => codec == AudioCodec::Mp3,
+        AudioFileFormat::Mpeg4 => codec == AudioCodec::Aac,
+        AudioFileFormat::Ogg => matches!(codec, AudioCodec::Vorbis | AudioCodec::Opus),
+        _ => false,
+    }
+}
+
+/// Fréquence de sortie : celle de la source (88,2 kHz pour le DSD), ou la plus haute de sa
+/// famille (44,1 ou 48 kHz × 2ⁿ) sous la limite.
+fn target_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
+    let source = if spec.format == SampleFormat::Dsd { 88_200 } else { spec.sample_rate };
+    let max = max?;
+    if source <= max {
+        return (spec.format == SampleFormat::Dsd).then_some(source);
+    }
+    let base = if source % 44_100 == 0 { 44_100 } else { 48_000 };
+    let mut rate = base;
+    while rate * 2 <= max {
+        rate *= 2;
+    }
+    Some(if rate <= max { rate } else { max })
+}
+
+/// Décodeur dont le début est déplacé à `start` : durée et positions comptées depuis là
+/// (en-tête FLAC juste pour un flux repris en cours).
+struct StartedAt {
+    inner: Box<dyn AudioDecoder>,
+    start: u64,
+}
+
+impl AudioDecoder for StartedAt {
+    fn spec(&self) -> AudioSpec {
+        self.inner.spec()
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        self.inner.total_frames().map(|total| total.saturating_sub(self.start))
+    }
+
+    fn estimated_total_frames(&self) -> Option<u64> {
+        self.inner.estimated_total_frames().map(|total| total.saturating_sub(self.start))
+    }
+
+    fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {
+        self.inner.next_block()
+    }
+
+    fn seek(&mut self, frame: u64) -> io::Result<u64> {
+        Ok(self.inner.seek(frame + self.start)?.saturating_sub(self.start))
+    }
+}

@@ -1,0 +1,152 @@
+use super::*;
+use crate::decoder::{DecoderOptions, SampleFormat, TrackId, open_audio_decoder, open_audio_decoder_from};
+use crate::encoder::{WavSampleFormat, wav_header, write_wav_int};
+use crate::library::TrackRef;
+use crate::transcoder::{TranscodeContainer, TranscodeOptions, transcode_file};
+use std::io::{self, Cursor, Read};
+use std::path::{Path, PathBuf};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("karbon-stream-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// WAVE stéréo entier.
+fn wav(path: &Path, rate: u32, bits: u8, frames: usize) -> Vec<Vec<i32>> {
+    let range = 1i64 << (bits - 2);
+    let planes: Vec<Vec<i32>> = (0..2).map(|channel| (0..frames).map(|index| (((index as i64 * 7919 + channel * 104_729) % (2 * range)) - range) as i32).collect()).collect();
+    let slices: Vec<&[i32]> = planes.iter().map(Vec::as_slice).collect();
+    let mut data = Vec::new();
+    write_wav_int(&slices, bits, &mut data);
+    let mut file = wav_header(rate, 2, WavSampleFormat::Int { bits }, Some(data.len() as u64));
+    file.extend(data);
+    std::fs::write(path, file).unwrap();
+    planes
+}
+
+fn read_all(mut stream: AudioStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+/// Flux transcodé décodé : forme du signal et échantillons entiers.
+fn decode(bytes: Vec<u8>) -> (crate::decoder::AudioSpec, Vec<Vec<i32>>) {
+    let mut decoder = open_audio_decoder_from(Box::new(Cursor::new(bytes)), DecoderOptions::default()).unwrap();
+    let spec = decoder.spec();
+    let mut planes = vec![Vec::new(); usize::from(spec.channels)];
+    while let Some(block) = decoder.next_block().unwrap() {
+        for (channel, plane) in planes.iter_mut().enumerate() {
+            plane.extend_from_slice(block.int_plane(channel).unwrap());
+        }
+    }
+    (spec, planes)
+}
+
+#[test]
+fn browser_formats_are_served_as_is() {
+    let directory = TempDir::new("original");
+    let source = directory.0.join("a.wav");
+    wav(&source, 44_100, 16, 10_000);
+    let flac = directory.0.join("a.flac");
+    transcode_file(&source, &flac, TranscodeOptions::new(TranscodeContainer::Flac)).unwrap();
+    for (path, mime) in [(&source, "audio/wav"), (&flac, "audio/flac")] {
+        let stream = open_stream(path, &StreamOptions::default()).unwrap();
+        assert!(!stream.is_transcoded());
+        assert_eq!(stream.mime_type(), mime);
+        let size = std::fs::metadata(path).unwrap().len();
+        assert_eq!(stream.content_length(), Some(size));
+        assert_eq!(stream.duration_seconds(), Some(10_000.0 / 44_100.0));
+        assert_eq!(read_all(stream), std::fs::read(path).unwrap());
+    }
+
+    // Requête Range : à partir d'un octet.
+    let mut stream = open_stream(&flac, &StreamOptions::default()).unwrap();
+    stream.seek_bytes(100).unwrap();
+    let mut tail = Vec::new();
+    stream.take(50).read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, std::fs::read(&flac).unwrap()[100..150]);
+}
+
+#[test]
+fn limits_force_transcoding_within_the_rate_family() {
+    let directory = TempDir::new("limits");
+    let path = directory.0.join("hd.wav");
+    let source = wav(&path, 96_000, 24, 9_600);
+
+    let options = StreamOptions { max_sample_rate: Some(48_000), ..StreamOptions::default() };
+    let mut stream = open_stream(&path, &options).unwrap();
+    assert!(stream.is_transcoded());
+    assert_eq!((stream.mime_type(), stream.content_length()), ("audio/flac", None));
+    assert_eq!((stream.spec().sample_rate, stream.spec().format), (48_000, SampleFormat::Int { bits: 24 }));
+    assert!(stream.seek_bytes(0).is_err());
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!(spec.sample_rate, 48_000);
+    assert!((planes[0].len() as i64 - 4_800).abs() < 64, "{} trames", planes[0].len());
+
+    // 24 bits sous une limite de 16 : même fréquence, profondeur réduite.
+    let options = StreamOptions { max_bits: Some(16), ..StreamOptions::default() };
+    let (spec, planes) = decode(read_all(open_stream(&path, &options).unwrap()));
+    assert_eq!((spec.sample_rate, spec.format), (96_000, SampleFormat::Int { bits: 16 }));
+    assert_eq!(planes[0].len(), source[0].len());
+
+    // Format imposé : WAVE, échantillons intacts.
+    let options = StreamOptions { format: StreamFormat::Wav, ..StreamOptions::default() };
+    let stream = open_stream(&path, &options).unwrap();
+    assert_eq!(stream.mime_type(), "audio/wav");
+    assert_eq!(decode(read_all(stream)).1, source);
+}
+
+#[test]
+fn start_position_transcodes_from_there() {
+    let directory = TempDir::new("start");
+    let path = directory.0.join("a.wav");
+    let source = wav(&path, 44_100, 16, 44_100);
+    let options = StreamOptions { start_seconds: 0.5, ..StreamOptions::default() };
+    let stream = open_stream(&path, &options).unwrap();
+    assert!(stream.is_transcoded());
+    assert_eq!(stream.duration_seconds(), Some(0.5));
+    let bytes = read_all(stream);
+    // En-tête FLAC : durée comptée depuis le départ.
+    assert_eq!(open_audio_decoder_from(Box::new(Cursor::new(bytes.clone())), DecoderOptions::default()).unwrap().total_frames(), Some(22_050));
+    let (_, planes) = decode(bytes);
+    assert_eq!(planes[0], source[0][22_050..]);
+    assert_eq!(planes[1], source[1][22_050..]);
+}
+
+#[test]
+fn sacd_tracks_are_transcoded() {
+    use crate::decoder::dst::dst_test_encoder::dst_test_signal;
+    use crate::decoder::sacd::tests::{FRAME_BYTES, disc_image};
+    let directory = TempDir::new("sacd");
+    let path = directory.0.join("disque.iso");
+    std::fs::write(&path, disc_image(&[(&dst_test_signal(2, 6 * FRAME_BYTES, 2), false)])).unwrap();
+    let track = TrackRef::new(&path, "stereo/2".parse().unwrap());
+    let original = StreamOptions { format: StreamFormat::Original, ..StreamOptions::default() };
+    assert_eq!(open_stream(track.clone(), &original).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+
+    let stream = open_stream(track, &StreamOptions::default()).unwrap();
+    assert_eq!((stream.mime_type(), stream.spec().sample_rate), ("audio/flac", 88_200));
+    assert_eq!(stream.duration_seconds(), Some(3.0 / 75.0));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!((spec.sample_rate, spec.format), (88_200, SampleFormat::Int { bits: 24 }));
+    // 3 trames SACD de 1/75 s à 88,2 kHz.
+    assert!((planes[0].len() as i64 - 3_528).abs() < 64, "{} trames", planes[0].len());
+
+    // Image entière servie telle quelle si on la demande.
+    let stream = open_stream(TrackRef::new(&path, TrackId::WHOLE), &original).unwrap();
+    assert_eq!(stream.mime_type(), "application/x-iso9660-image");
+    let _ = open_audio_decoder(&path, DecoderOptions::default()).unwrap();
+}

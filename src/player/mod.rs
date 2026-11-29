@@ -1,0 +1,16 @@
+//! Lecteur local : un thread de décodage remplit un tampon sans verrou de plusieurs
+//! secondes, un thread de sortie le vide vers la carte son.
+mod audio_player;
+mod decode_thread;
+mod output_thread;
+mod play_queue;
+mod player_events;
+mod player_options;
+mod sample_chunk;
+mod spsc_queue;
+mod track_source;
+
+pub use audio_player::{AudioPlayer, PlaybackState, PlayerEvent, PlayerStatus};
+pub use play_queue::{QueueItem, QueueItemId, QueueSnapshot, RepeatMode};
+pub use player_events::{EventSubscription, NextEvent};
+pub use player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};

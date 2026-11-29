@@ -1,0 +1,52 @@
+[package]
+name = "karbon-audio"
+version = "0.1.0"
+description = "Pure Rust audio engine: decoding, bit-perfect playback and transcoding, with zero codec dependencies."
+authors = ["LaRevueGeeK <contact@rustmusic.dev>"]
+edition = "2024"
+# Licence à décider avant publication (voir README) : les tables reprises des données de
+# FFmpeg (LGPL 2.1+) imposent une licence compatible tant qu'elles ne sont pas régénérées.
+repository = "https://github.com/larevuegeek/karbon-audio"
+readme = "README.md"
+keywords = ["audio", "decoder", "flac", "dsd", "bit-perfect"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+exclude = ["tests/audio-corpus/files/", "tests/audio-corpus/references/", "logs/"]
+
+[features]
+# Sonde et décodage sont toujours compilés ; le reste est optionnel.
+default = ["transcode", "output", "player"]
+# Transcodage en flux : encodeurs FLAC/WAVE, rééchantillonneur, DSD → PCM.
+transcode = []
+# Sortie carte son : WASAPI, ALSA (chargée à l'exécution), CoreAudio, DoP.
+output = ["dep:windows-sys"]
+# Lecteur local (file d'attente, gapless) au-dessus de la sortie.
+player = ["output", "transcode"]
+# Bancs de comparaison face à Symphonia (outil de développement, hors API).
+compare-symphonia = ["dep:symphonia", "dep:windows-sys"]
+# Types publics sérialisables (état du lecteur, événements, file, tags, métadonnées) :
+# JSON direct dans une API web.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1.0", optional = true, features = ["derive"] }
+symphonia = { version = "0.6.1", optional = true, default-features = false, features = ["flac", "mpa", "wav", "aiff", "ogg", "isomp4", "all-meta", "aac", "alac", "pcm", "vorbis"] }
+
+[target.'cfg(windows)'.dependencies]
+# Sortie audio WASAPI : formats, COM, événements et priorité MMCSS.
+windows-sys = { version = "0.61.2", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+serde_json = "1.0.150"
+sha2 = "0.11.0"
+
+[[bin]]
+# Outil en ligne de commande : lecture, transcodage, sonde, bancs.
+name = "karbon-audio"
+path = "src/bin/karbon_audio/main.rs"
+required-features = ["player"]

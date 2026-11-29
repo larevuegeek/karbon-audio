@@ -1,0 +1,222 @@
+# Intégrer Karbon Audio dans une application
+
+Ce guide s'adresse à une application qui veut une bibliothèque musicale, un lecteur local ou un serveur de streaming. Il montre comment brancher le moteur. Le fonctionnement interne est décrit dans [décodage, lecture et transcodage](decodage.md), les tags dans [tags et métadonnées](tags.md).
+
+Un seul import suffit :
+
+```rust
+use karbon_audio::prelude::*;
+```
+
+Exemple complet, qui scanne un dossier, sert un flux puis joue une file si on le lui demande :
+
+```powershell
+cargo run --release --example integration -- D:\Musique          # scan et flux, sans son
+cargo run --release --example integration -- D:\Musique --play   # joue les 3 premières pistes
+```
+
+## Fonctionnalités Cargo
+
+| Besoin | Dépendance |
+| --- | --- |
+| Lecteur local, bibliothèque et streaming | `karbon-audio = "0.1"` (tout est actif par défaut) |
+| Serveur sans carte son (scan et streaming) | `karbon-audio = { version = "0.1", default-features = false, features = ["transcode"] }` |
+| Réponses JSON directes | ajouter `features = ["serde"]` |
+
+Avec `serde`, ces types se sérialisent et se désérialisent :
+
+- l'état du lecteur (`PlayerStatus`) et ses événements (`PlayerEvent`), en sérialisation seulement ;
+- la file (`QueueSnapshot`) et les réglages (`PlayerOptions`) ;
+- les tags (`Tags`, `TagKey`, `Picture`), les métadonnées (`AudioMetadata`) et les fiches de bibliothèque (`LibraryTrack`) ;
+- les formats (`AudioSpec`, `HardwareFormat`, `AudioFileFormat`, `AudioCodec`) et les pistes (`TrackId`).
+
+Aucun runtime asynchrone n'est imposé : tokio, async-std et smol fonctionnent tous.
+
+## Désigner une piste : `TrackRef`
+
+Un fichier ordinaire contient une piste, une image SACD en contient plusieurs. Partout où l'on attend une piste (file du lecteur, flux HTTP), on accepte un `impl Into<TrackRef>`, c'est-à-dire :
+
+- un chemin : `"a.flac"`, `PathBuf` ou `&Path` ;
+- une fiche de bibliothèque : `&LibraryTrack` ;
+- `TrackRef::new("disque.iso", "stereo/3".parse()?)`.
+
+En base, une piste se garde comme le couple chemin et `TrackId`. Le `TrackId` s'écrit `1` pour un fichier ordinaire, `stereo/3` ou `multichannel/3` pour une piste de SACD, et se relit avec `parse()`.
+
+## Bibliothèque : `LibraryScanner`
+
+```rust
+let scanner = LibraryScanner::new()                 // un travailleur par cœur, au plus 8
+    .skip_unchanged(move |stamp| known.is_unchanged(stamp.path, stamp.size, stamp.modified));
+let cancel = scanner.cancel_handle();              // à garder : cancel.cancel() depuis un autre thread
+let summary = scanner.scan("/musique", |event, progress| match event {
+    ScanEvent::Track(track) => batch.push(*track),  // insertion en base par lots
+    ScanEvent::Unchanged(path) => seen.push(path),  // connu, rien à relire
+    ScanEvent::Failed { path, error } => log::warn!("{}: {error}", path.display()),
+});
+```
+
+**Parcours.** Les sous-dossiers sont parcourus ; un fichier est retenu sur son extension (formats reconnus seulement). Les fichiers cachés (`.xxx`, dont les `._xxx` de macOS) et les liens symboliques sont écartés par défaut (`include_hidden`, `follow_links`).
+
+**Fil des événements.** Les événements arrivent sur le thread de l'appelant, dans l'ordre où les fichiers se terminent. La file entre travailleurs et appelant est bornée : une base lente ralentit le scan sans faire grossir la mémoire.
+
+**Erreurs.** Un fichier illisible donne `Failed` sans arrêter le scan. Même un décodeur qui panique sur un fichier corrompu ne fait que produire `Failed`.
+
+**Fichiers inchangés.** `skip_unchanged` reçoit la taille et la date de modification de chaque fichier. S'il répond vrai, le fichier n'est pas ouvert (`Unchanged`). Un fichier connu de la base mais absent des événements a disparu du disque.
+
+**Liste de fichiers.** `scan_files(&[...])` lit une liste donnée (fichiers signalés par une surveillance du disque) ; `scan_file(chemin)` lit un seul fichier.
+
+### La fiche `LibraryTrack`
+
+| Champ | Contenu |
+| --- | --- |
+| `path`, `track` | fichier et piste (`TrackId::WHOLE`, ou piste d'image SACD) |
+| `title`, `artist`, `album`, `album_artist`, `genre` | valeurs multiples jointes par `; ` (toutes dans `tags`) |
+| `year`, `date` | année tirée de la date, et date telle qu'écrite |
+| `track_number`, `track_total`, `disc_number`, `disc_total` | numéros (`3/12` est décomposé) |
+| `duration_seconds`, `bitrate` | durée ; débit moyen en bit/s (`None` pour une piste de SACD) |
+| `sample_rate`, `channels`, `bits_per_sample`, `sample_format` | forme du signal ; DSD : fréquence en bits (2 822 400 en DSD64), sans profondeur |
+| `format`, `codec`, `audio_format`, `mime_type` | conteneur et codec ; libellé court (`FLAC`, `MP3`, `ALAC`, `DSF`, `SACD`) ; type MIME |
+| `file_size`, `modified` | pour le prochain `skip_unchanged` |
+| `replay_gain` | gains et crêtes, piste et album |
+| `cover` | pochette avant (sinon la première), repérée sans être lue ; `load_cover()` en donne les octets |
+| `extra_tags` | tous les autres champs, par nom (`COMPOSER`, `MUSICBRAINZ_ALBUMID`, noms natifs) |
+| `tags` | les tags complets, sans les images |
+
+**Images SACD.** Une image SACD donne une fiche par piste de la zone stéréo. La zone multicanal n'est retenue que si le disque n'a pas de stéréo ; `sacd_areas(SacdAreas::Both)` prend les deux zones, et chaque morceau apparaît alors deux fois.
+
+**Débit.** Sur le corpus de test (200 fichiers de 24 formats), le scan prend 22 ms quand les fichiers sont déjà en cache. Seules les zones de tags et d'en-têtes sont lues, par fenêtres de 64 Kio : un partage réseau reste rapide.
+
+## Streaming HTTP : `open_stream`
+
+```rust
+let options = StreamOptions { max_sample_rate: Some(192_000), ..StreamOptions::default() };
+let mut stream = open_stream(&track, &options)?;   // AudioStream : Read + Send
+stream.mime_type();       // Content-Type
+stream.content_length();  // Some(taille) pour un fichier servi tel quel, None si transcodé
+stream.seek_bytes(début)?; // requête Range, fichier servi tel quel seulement
+```
+
+En mode `StreamFormat::Auto` (défaut), le fichier est envoyé **tel quel** quand un navigateur sait le lire : FLAC et WAVE jusqu'à 24 bits, MP3, AAC en MP4, Vorbis et Opus en Ogg. Tout le reste est **transcodé en FLAC** au fil de l'eau : DSD, SACD, APE, WavPack, ALAC, WMA, DTS, FLAC 32 bits…
+
+**Limites.** `max_sample_rate` et `max_bits` imposent le transcodage au-delà des valeurs données. Le rééchantillonnage vise la plus haute fréquence de la même famille : 176,4 kHz donne 88,2 kHz sous une limite de 96 kHz.
+
+**Reprise en cours de piste.** `start_seconds` fait partir le flux transcodé de cette position ; la durée annoncée dans l'en-tête FLAC est alors celle qui reste.
+
+**Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD. `Flac` et `Wav` transcodent toujours.
+
+**Contenu du transcodage.** Un DSD sort en FLAC 88,2 kHz 24 bits. Sans changement de fréquence ni de profondeur, les échantillons entiers passent intacts : le transcodage est bit-perfect.
+
+Avec axum, la lecture (bloquante) se fait dans un thread de `spawn_blocking` qui pousse des morceaux vers le corps de la réponse :
+
+```rust
+use axum::{body::Body, http::header, response::Response};
+use karbon_audio::prelude::*;
+use std::io::Read;
+use tokio_stream::wrappers::ReceiverStream;
+
+async fn stream_track(track: TrackRef) -> Result<Response, AppError> {
+    let options = StreamOptions::default();
+    let mut stream = tokio::task::spawn_blocking(move || open_stream(track, &options)).await??;
+    let mut response = Response::builder().header(header::CONTENT_TYPE, stream.mime_type());
+    if let Some(length) = stream.content_length() {
+        response = response.header(header::CONTENT_LENGTH, length).header(header::ACCEPT_RANGES, "bytes");
+    }
+    let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    tokio::task::spawn_blocking(move || {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let chunk = match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => Ok(buffer[..count].to_vec()),
+                Err(error) => Err(error),
+            };
+            let failed = chunk.is_err();
+            // Client parti : l'envoi échoue, le transcodage s'arrête.
+            if sender.blocking_send(chunk).is_err() || failed {
+                break;
+            }
+        }
+    });
+    Ok(response.body(Body::from_stream(ReceiverStream::new(receiver)))?)
+}
+```
+
+Pour une requête `Range` sur un fichier servi tel quel, il suffit d'appeler `stream.seek_bytes(début)` puis de lire `(&mut stream).take(longueur)`.
+
+## Lecteur local : `AudioPlayer`
+
+```rust
+let player = AudioPlayer::with_options(PlayerOptions {
+    output: OutputOptions { exclusive: true, strict_exclusive: true, ..OutputOptions::default() },
+    crossfade: None,                                   // Some(CrossfadeSettings::default()) : 5 s
+    ..PlayerOptions::default()
+})?;
+let ids = player.play_all(&album_tracks, 0)?;          // Vec<QueueItemId>
+player.enqueue(&other_track)?;
+player.set_repeat(RepeatMode::All)?;
+```
+
+**Poignée partagée.** `AudioPlayer` est `Clone + Send + Sync` : chaque clone pilote le même lecteur. On le range dans l'état partagé du serveur (`State<AudioPlayer>`) sans `Mutex`. Les threads s'arrêtent quand le dernier clone disparaît.
+
+**File d'attente.** Chaque entrée reçoit un `QueueItemId` stable, rendu aussitôt :
+
+- édition : `enqueue`, `enqueue_all`, `enqueue_next`, `remove`, `move_item`, `clear_queue` ;
+- navigation : `jump(id)`, `next`, `previous` (début de la piste en cours après 3 s) ;
+- répétition : `set_repeat` (`Off`, `One`, `All`) ;
+- lecture de l'état : `queue()` donne un `QueueSnapshot` avec les entrées, celle qu'on entend et le mode de répétition.
+
+Modifier la file pendant la lecture ne coupe pas la piste entendue. Les pistes décodées d'avance qui n'ont plus leur place sont jetées, puis la suite est recalculée.
+
+**État.** `status()` renvoie un `PlayerStatus` :
+
+- état, entrée et chemin en cours ;
+- position et durée en secondes ;
+- formats de la source et du matériel ;
+- secondes en tampon, volume et dernière erreur.
+
+La position suit l'horloge de la carte, latence comprise.
+
+**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished` et `Error`. Ils se lisent de trois façons :
+
+```rust
+let mut events = player.subscribe();
+events.try_next();                              // sans attendre
+events.next_timeout(Duration::from_secs(1));    // en bloquant au plus 1 s
+while let Some(event) = events.next().await {   // dans une tâche asynchrone (tokio ou autre)
+    socket.send(serde_json::to_string(&event)?).await?;
+}
+```
+
+Un abonné qui ne lit plus garde au plus 1 024 événements ; au-delà, les plus anciens sont oubliés. Supprimer l'abonnement le retire.
+
+### Enchaînements sans blanc ni claquement
+
+**Sans blanc.** Deux pistes de même format s'enchaînent dans le même flux, sans rouvrir la carte ni insérer de silence. C'est le cas d'un album en DSD, en DoP comme en natif.
+
+**DoP.** Le flux DoP n'est jamais interrompu : la suite des marqueurs `0x05`/`0xFA` reste continue entre deux pistes et pendant une pause.
+
+- Une amorce de silence DSD (`dop_preroll_ms`, 100 ms) précède le premier morceau, le temps que le DAC verrouille le mode DSD sans laisser passer de bruit.
+- La pause envoie du silence DSD (`0x69`) au lieu d'arrêter le flux. Le DAC ne bascule donc pas en PCM, ce qui évite le « pop » à la reprise.
+- Ce silence n'est pas compté dans la position.
+
+**PCM.** Pause, déplacement et arrêt se font par un micro-fondu de 5 ms (sortie, puis entrée à la reprise) ; un changement de volume suit une rampe de 10 ms. `anti_pop: false` désactive ces protections.
+
+**Fondu enchaîné.** Il est désactivé par défaut. Avec `crossfade: Some(CrossfadeSettings { duration_ms: 5000, skip_same_album: true })`, les deux pistes sont mélangées à puissance constante (cos/sin) pendant `duration_ms`.
+
+- Le fondu n'est jamais appliqué entre deux pistes du même album, pour garder les enchaînements voulus (live, opéra, album concept). `skip_same_album: false` l'applique partout.
+- Il porte sur le PCM seulement : le DSD reste bit-perfect et s'enchaîne sans fondu.
+- Quand il est actif, le traitement passe en flottant à une fréquence commune, et la lecture n'est plus bit-perfect.
+- `set_crossfade` le change en cours de lecture.
+
+## Récapitulatif des valeurs par défaut
+
+| Réglage | Défaut |
+| --- | --- |
+| `buffer_seconds` | 10 s décodées d'avance |
+| `preload_bytes` | 512 Mio : la piste suivante est lue en mémoire si elle tient dedans |
+| `resampler_quality` | `High` (≈ 137 dB), seulement si la carte refuse la fréquence |
+| `replay_gain` | désactivé |
+| `volume` | 1,0 (bit-perfect) |
+| `crossfade` | désactivé ; 5 s, sauf même album, quand on l'active |
+| `anti_pop` | activé |
+| `dop_preroll_ms` | 100 ms |

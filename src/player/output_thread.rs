@@ -1,0 +1,900 @@
+//! Thread de sortie (consommateur) : prend les blocs dans le tampon et les pousse vers la
+//! carte au rythme du matériel, une période à la fois, en traitant les ordres entre deux
+//! écritures. Il ne décode rien : un décodage lent ne l'atteint pas tant que le tampon
+//! n'est pas vide.
+//!
+//! - Ouverture de la sortie à chaque nouveau format joué. En exclusif, une fréquence refusée
+//!   est essayée parmi les fréquences voisines ; la piste est alors reprise rééchantillonnée
+//!   vers celle que la carte accepte. Un DSD refusé en natif comme en DoP est repris en PCM.
+//! - Gain : volume logiciel (rampe de 10 ms) et fondus anti-pop (5 ms) appliqués ici, pour
+//!   être entendus aussitôt malgré le tampon. À volume 1 sans fondu, les blocs passent intacts.
+//! - Anti-pop : pause, déplacement, saut et arrêt attendent qu'un fondu (PCM) ou du silence
+//!   (DoP) ait été joué avant de vider la carte ; en pause, la carte reçoit du silence
+//!   (0x69 en DoP : le DAC garde le DSD) ; au démarrage d'un flux DoP, un silence d'amorce
+//!   laisse le DAC reconnaître le DSD. Les silences ne comptent pas dans la position.
+
+use super::audio_player::{PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus};
+use super::decode_thread::{DecodeCommand, RingState};
+use super::play_queue::{QueueItemId, SharedQueue, lock};
+use super::player_events::EventHub;
+use super::player_options::PlayerOptions;
+use super::sample_chunk::{ChunkData, ChunkKind, SampleChunk, TrackInfo};
+use super::spsc_queue::{Consumer, Producer};
+use super::track_source::OutputPlan;
+use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
+use crate::output::{AudioOutput, OutputOptions, OutputState, open_audio_output};
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Ouverture d'une sortie (remplaçable par une fausse sortie dans les tests).
+pub(super) type OutputOpener = Arc<dyn Fn(AudioSpec, &OutputOptions) -> io::Result<Box<dyn AudioOutput>> + Send + Sync>;
+
+pub(super) fn system_opener() -> OutputOpener {
+    Arc::new(open_audio_output)
+}
+
+/// Rampe du volume.
+const VOLUME_RAMP_MILLIS: u32 = 10;
+/// Fondus anti-pop.
+const FADE_MILLIS: u32 = 5;
+/// Trames traitées au plus d'un coup quand un gain s'applique (latence des ordres).
+const GAIN_BLOCK: usize = 1024;
+/// Silence écrit d'un coup (pause, attente).
+const SILENCE_MILLIS: u32 = 10;
+/// Attente maximale de la fin d'un fondu par la carte.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// En deçà, « précédente » change de piste ; au-delà, elle revient au début de la piste.
+const PREVIOUS_RESTARTS_AFTER: f64 = 3.0;
+
+/// Portion du flux écrit appartenant à une piste ; positions en trames écrites depuis le
+/// dernier vidage (silences compris).
+struct Segment {
+    track: Arc<TrackInfo>,
+    start_written: u64,
+    base_frame: u64,
+}
+
+#[derive(Default)]
+struct Timeline {
+    segments: VecDeque<Segment>,
+    written: u64,
+    /// Trames jouées par trame matérielle (16 en DoP).
+    ratio: u64,
+    /// Silences écrits (début, longueur) : hors de la position.
+    gaps: Vec<(u64, u64)>,
+}
+
+impl Timeline {
+    fn new(ratio: u64) -> Self {
+        Self { ratio, ..Self::default() }
+    }
+
+    /// Trames d'audio parmi les `written` premières trames écrites.
+    fn audio_at(&self, written: u64) -> u64 {
+        let silence: u64 = self.gaps.iter().map(|&(start, len)| len.min(written.saturating_sub(start))).sum();
+        written - silence
+    }
+}
+
+/// Gain en cours de rampe ; sa longueur en trames se fixe à la première écriture (la
+/// fréquence n'est pas toujours connue quand elle est demandée).
+#[derive(Clone, Copy)]
+struct Ramp {
+    from: f32,
+    to: f32,
+    millis: u32,
+    total: usize,
+    elapsed: usize,
+}
+
+impl Ramp {
+    /// Gain au milieu de la trame `index` : jamais exactement le départ ni l'arrivée.
+    fn gain(&self, index: usize) -> f32 {
+        let progress = (((self.elapsed + index) as f32 + 0.5) / self.total.max(1) as f32).min(1.0);
+        self.from + (self.to - self.from) * progress
+    }
+}
+
+/// Ce qui suit un fondu de sortie, une fois joué.
+#[derive(Debug, Clone, PartialEq)]
+enum Deferred {
+    Pause,
+    Stop,
+    /// Lecture de `item` à `frame` ; `heard` : déplacement dans la piste entendue (pas
+    /// d'annonce de début).
+    Start { item: QueueItemId, frame: u64, heard: bool },
+}
+
+enum Quiesce {
+    None,
+    /// Fondu vers le silence en cours d'écriture.
+    Fading(Deferred),
+    /// Le fondu est écrit ; on attend que la carte l'ait joué (en écrivant du silence).
+    Draining { action: Deferred, until: u64, since: Instant },
+}
+
+/// Résultat de l'ouverture d'une sortie pour un format.
+enum Opened {
+    Ready(Box<dyn AudioOutput>),
+    /// La piste doit être reprise convertie ; `Some` : sortie déjà ouverte pour ce format.
+    Renegotiate(OutputPlan, Option<(AudioSpec, Box<dyn AudioOutput>)>),
+}
+
+pub(super) struct OutputThread {
+    commands: Receiver<PlayerCommand>,
+    decode: Sender<DecodeCommand>,
+    events: Arc<EventHub>,
+    status: Arc<Mutex<PlayerStatus>>,
+    queue: SharedQueue,
+    filled: Consumer<SampleChunk>,
+    free: Producer<SampleChunk>,
+    ring: Arc<RingState>,
+    options: PlayerOptions,
+    opener: OutputOpener,
+    output: Option<Box<dyn AudioOutput>>,
+    output_spec: Option<AudioSpec>,
+    generation: u64,
+    epoch: u64,
+    /// Lecture gardée malgré le changement d'époque (celle qu'on entend).
+    keep: Option<u64>,
+    /// Une lecture est en cours ou attendue (des blocs vont arriver).
+    active: bool,
+    paused: bool,
+    /// Pause du périphérique lui-même (sans anti-pop).
+    hard_paused: bool,
+    quiesce: Quiesce,
+    timeline: Timeline,
+    chunk: Option<SampleChunk>,
+    offset: usize,
+    /// Entrée dont le prochain début ne s'annonce pas (déplacement).
+    quiet_item: Option<QueueItemId>,
+    /// Dernière lecture demandée au décodage (entrée, trame) : rejouée si la file change
+    /// avant qu'on l'entende.
+    last_start: Option<(QueueItemId, u64)>,
+    /// Silence DoP d'amorce à écrire avant la prochaine musique.
+    need_preroll: bool,
+    /// Déplacement demandé avant le premier bloc (juste après la lecture).
+    pending_seek: Option<f64>,
+    volume: f32,
+    gain: f32,
+    ramp: Option<Ramp>,
+    scratch: Vec<Vec<f32>>,
+    silence: Option<(AudioSpec, ChunkData, usize)>,
+}
+
+impl OutputThread {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        commands: Receiver<PlayerCommand>,
+        decode: Sender<DecodeCommand>,
+        events: Arc<EventHub>,
+        status: Arc<Mutex<PlayerStatus>>,
+        queue: SharedQueue,
+        filled: Consumer<SampleChunk>,
+        free: Producer<SampleChunk>,
+        ring: Arc<RingState>,
+        options: PlayerOptions,
+        opener: OutputOpener,
+    ) -> Self {
+        let volume = options.volume.clamp(0.0, 1.0);
+        Self {
+            commands,
+            decode,
+            events,
+            status,
+            queue,
+            filled,
+            free,
+            ring,
+            options,
+            opener,
+            output: None,
+            output_spec: None,
+            generation: 0,
+            epoch: 0,
+            keep: None,
+            active: false,
+            paused: false,
+            hard_paused: false,
+            quiesce: Quiesce::None,
+            timeline: Timeline::default(),
+            chunk: None,
+            offset: 0,
+            quiet_item: None,
+            last_start: None,
+            need_preroll: false,
+            pending_seek: None,
+            volume,
+            gain: volume,
+            ramp: None,
+            scratch: Vec::new(),
+            silence: None,
+        }
+    }
+
+    fn emit(&self, event: PlayerEvent) {
+        self.events.publish(event);
+    }
+
+    fn publish(&self, change: impl FnOnce(&mut PlayerStatus)) {
+        change(&mut self.status.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn send(&self, command: DecodeCommand) {
+        let _ = self.decode.send(command);
+        self.ring.wake_decoder();
+    }
+
+    pub(super) fn run(mut self) {
+        loop {
+            let waiting = !self.active || (self.hard_paused && matches!(self.quiesce, Quiesce::None));
+            let command = if waiting {
+                Some(self.commands.recv().unwrap_or(PlayerCommand::Shutdown))
+            } else {
+                match self.commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(PlayerCommand::Shutdown),
+                }
+            };
+            if let Some(command) = command {
+                if command == PlayerCommand::Shutdown {
+                    break;
+                }
+                if let Err(error) = self.handle(command) {
+                    self.fail(error);
+                }
+                continue;
+            }
+            if let Err(error) = self.step() {
+                self.fail(error);
+            }
+        }
+        self.send(DecodeCommand::Shutdown);
+        self.release_output();
+        self.events.close();
+    }
+
+    // ----- Ordres -----
+
+    fn handle(&mut self, command: PlayerCommand) -> io::Result<()> {
+        match command {
+            PlayerCommand::Start { item, frame } => {
+                self.active = true;
+                self.request(Deferred::Start { item, frame, heard: false })?;
+            }
+            PlayerCommand::QueueChanged => self.queue_changed(),
+            PlayerCommand::Next => match self.audible_item().and_then(|item| self.following(item)) {
+                Some(next) => self.request(Deferred::Start { item: next, frame: 0, heard: false })?,
+                None if self.active => self.request(Deferred::Stop)?,
+                None => {}
+            },
+            PlayerCommand::Previous => {
+                let Some(current) = self.audible_item() else { return Ok(()) };
+                let position = self.status.lock().unwrap_or_else(PoisonError::into_inner).position_seconds;
+                let previous = lock(&self.queue).before(current).map(|item| item.id);
+                match previous {
+                    Some(previous) if position < PREVIOUS_RESTARTS_AFTER => self.request(Deferred::Start { item: previous, frame: 0, heard: false })?,
+                    _ => self.request(Deferred::Start { item: current, frame: 0, heard: true })?,
+                }
+            }
+            PlayerCommand::Pause => {
+                if self.active && !self.paused {
+                    self.request(Deferred::Pause)?;
+                }
+            }
+            PlayerCommand::Resume => self.resume()?,
+            PlayerCommand::Seek(seconds) => {
+                let seconds = seconds.max(0.0);
+                let target = self.timeline.segments.front().map(|segment| (segment.track.item, segment.track.spec.sample_rate)).or_else(|| self.last_start.map(|(item, _)| (item, 0)));
+                if let Some((item, rate)) = target {
+                    if rate == 0 {
+                        // Rien d'entendu encore : la position sera convertie au premier bloc.
+                        self.pending_seek = Some(seconds);
+                        return Ok(());
+                    }
+                    let frame = (seconds * f64::from(rate)) as u64;
+                    self.request(Deferred::Start { item, frame, heard: true })?;
+                    self.publish(|status| status.position_seconds = seconds);
+                }
+            }
+            PlayerCommand::Stop => {
+                if self.active {
+                    self.request(Deferred::Stop)?;
+                }
+            }
+            PlayerCommand::SetVolume(volume) => {
+                let volume = volume.clamp(0.0, 1.0);
+                self.volume = volume;
+                if !self.paused && !matches!(self.quiesce, Quiesce::Fading(_)) {
+                    self.ramp_to(volume, VOLUME_RAMP_MILLIS);
+                }
+                self.publish(|status| status.volume = volume);
+            }
+            PlayerCommand::SetReplayGain(settings) => {
+                self.options.replay_gain = settings;
+                self.send(DecodeCommand::SetReplayGain(settings));
+                // Appliqué tout de suite : la piste entendue est reprise là où on l'entend.
+                if let Some(segment) = self.timeline.segments.front() {
+                    let item = segment.track.item;
+                    let frame = self.heard_frame();
+                    self.request(Deferred::Start { item, frame, heard: true })?;
+                }
+            }
+            PlayerCommand::SetCrossfade(settings) => {
+                self.options.crossfade = settings;
+                self.send(DecodeCommand::SetCrossfade(settings));
+            }
+            PlayerCommand::Shutdown => {}
+        }
+        Ok(())
+    }
+
+    fn audible_item(&self) -> Option<QueueItemId> {
+        self.timeline.segments.front().map(|segment| segment.track.item).or_else(|| self.last_start.map(|(item, _)| item))
+    }
+
+    fn following(&self, item: QueueItemId) -> Option<QueueItemId> {
+        let queue = lock(&self.queue);
+        let index = queue.index_of(item)?;
+        // « Suivante » demandée : la répétition d'une seule piste ne retient pas l'utilisateur.
+        queue.items.get(index + 1).or(if queue.repeat == super::RepeatMode::All { queue.items.first() } else { None }).map(|item| item.id)
+    }
+
+    /// Exécute `action` tout de suite, ou après un fondu de sortie (anti-pop).
+    fn request(&mut self, action: Deferred) -> io::Result<()> {
+        let playing = self.output.as_ref().is_some_and(|output| output.state() == OutputState::Playing) && !self.paused;
+        if !self.options.anti_pop || !playing {
+            return self.execute(action);
+        }
+        match &mut self.quiesce {
+            Quiesce::None => {}
+            // Un fondu est déjà en cours : la dernière demande l'emporte.
+            Quiesce::Fading(pending) | Quiesce::Draining { action: pending, .. } => {
+                *pending = action;
+                return Ok(());
+            }
+        }
+        if self.is_dop() {
+            if action == Deferred::Pause {
+                return self.execute(action);
+            }
+            // DoP : pas de fondu possible ; du silence est joué avant de vider la carte.
+            self.quiesce = Quiesce::Draining { action, until: self.timeline.written, since: Instant::now() };
+        } else {
+            self.ramp_to(0.0, FADE_MILLIS);
+            self.quiesce = Quiesce::Fading(action);
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, action: Deferred) -> io::Result<()> {
+        self.quiesce = Quiesce::None;
+        match action {
+            Deferred::Pause => {
+                self.paused = true;
+                if !self.options.anti_pop
+                    && let Some(output) = self.output.as_mut()
+                {
+                    output.pause()?;
+                    self.hard_paused = true;
+                }
+                self.publish(|status| status.state = PlaybackState::Paused);
+            }
+            Deferred::Stop => {
+                let generation = self.next_generation();
+                self.send(DecodeCommand::Stop { generation });
+                self.stop_playback();
+            }
+            Deferred::Start { item, frame, heard } => {
+                let generation = self.next_generation();
+                if let Some(output) = self.output.as_mut() {
+                    output.flush()?;
+                }
+                self.timeline = Timeline::new(self.timeline.ratio.max(1));
+                self.need_preroll = true;
+                self.paused = false;
+                self.hard_paused = false;
+                self.active = true;
+                self.pending_seek = None;
+                self.quiet_item = heard.then_some(item);
+                self.last_start = Some((item, frame));
+                // Reprise en cours de piste : fondu d'entrée.
+                if frame > 0 && self.options.anti_pop {
+                    self.gain = 0.0;
+                    self.ramp_to(self.volume, FADE_MILLIS);
+                } else {
+                    self.gain = self.volume;
+                    self.ramp = None;
+                }
+                lock(&self.queue).current = Some(item);
+                let epoch = self.epoch;
+                self.send(DecodeCommand::Start { generation, epoch, item, frame, plan: None });
+                self.publish(|status| status.state = PlaybackState::Playing);
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        if !self.paused {
+            return Ok(());
+        }
+        self.paused = false;
+        if self.hard_paused {
+            self.hard_paused = false;
+            if let Some(output) = self.output.as_mut() {
+                output.resume()?;
+            }
+        } else if self.options.anti_pop && !self.is_dop() {
+            self.gain = 0.0;
+            self.ramp_to(self.volume, FADE_MILLIS);
+        }
+        self.publish(|status| status.state = PlaybackState::Playing);
+        Ok(())
+    }
+
+    /// La file a changé : les blocs déjà décodés d'avance après la piste entendue peuvent
+    /// être faux. Nouvelle époque ; le décodage reprend après elle si besoin.
+    fn queue_changed(&mut self) {
+        let Some(segment) = self.timeline.segments.front() else {
+            // Rien d'entendu encore : la lecture demandée est relancée sur la nouvelle file.
+            if let Some((item, frame)) = self.last_start
+                && self.active
+            {
+                let _ = self.execute(Deferred::Start { item, frame, heard: false });
+            }
+            return;
+        };
+        let keep = segment.track.id;
+        self.epoch += 1;
+        self.keep = Some(keep);
+        // Bloc d'une autre lecture déjà en main : à jeter aussi.
+        if self.chunk.as_ref().and_then(|chunk| chunk.track.as_ref()).is_some_and(|track| track.id != keep)
+            && let Some(chunk) = self.chunk.take()
+        {
+            self.recycle(chunk);
+            self.offset = 0;
+        }
+        self.send(DecodeCommand::QueueChanged { epoch: self.epoch, keep });
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.keep = None;
+        if let Some(chunk) = self.chunk.take() {
+            self.recycle(chunk);
+        }
+        self.offset = 0;
+        self.generation
+    }
+
+    /// Trame entendue de la piste en tête de la chronologie.
+    fn heard_frame(&self) -> u64 {
+        let Some(segment) = self.timeline.segments.front() else { return 0 };
+        let played = self.output.as_ref().and_then(|output| output.played_frames().ok()).unwrap_or(0) * self.timeline.ratio.max(1);
+        segment.base_frame + self.timeline.audio_at(played).saturating_sub(self.timeline.audio_at(segment.start_written))
+    }
+
+    fn recycle(&mut self, chunk: SampleChunk) {
+        // File libre pleine (ne devrait pas arriver) : le bloc est simplement libéré.
+        let _ = self.free.push(chunk);
+        self.ring.wake_decoder();
+    }
+
+    fn is_dop(&self) -> bool {
+        self.output.as_ref().is_some_and(|output| output.format().dop)
+    }
+
+    fn ramp_to(&mut self, target: f32, millis: u32) {
+        self.ramp = Some(Ramp { from: self.gain, to: target, millis, total: 0, elapsed: 0 });
+    }
+
+    // ----- Écriture -----
+
+    /// Une étape : au plus une période écrite (musique ou silence).
+    fn step(&mut self) -> io::Result<()> {
+        if let Quiesce::Draining { until, since, .. } = self.quiesce {
+            let played = match self.output.as_ref() {
+                Some(output) => output.played_frames()?.saturating_mul(self.timeline.ratio.max(1)),
+                None => u64::MAX,
+            };
+            if (played >= until || since.elapsed() > DRAIN_TIMEOUT)
+                && let Quiesce::Draining { action, .. } = std::mem::replace(&mut self.quiesce, Quiesce::None)
+            {
+                return self.execute(action);
+            }
+            return self.write_silence();
+        }
+        if self.paused {
+            return if self.hard_paused { Ok(()) } else { self.write_silence() };
+        }
+        if self.chunk.is_none() {
+            let Some(chunk) = self.filled.pop() else {
+                if matches!(self.quiesce, Quiesce::Fading(_)) {
+                    // Plus rien à faire décroître : le silence suffit.
+                    self.finish_fade();
+                    return Ok(());
+                }
+                std::thread::park_timeout(Duration::from_millis(2));
+                return Ok(());
+            };
+            let duration = chunk.duration_micros();
+            let _ = self.ring.queued_micros.try_update(Ordering::AcqRel, Ordering::Acquire, |value| Some(value.saturating_sub(duration)));
+            self.ring.wake_decoder();
+            let stale_epoch = chunk.epoch != self.epoch && chunk.track.as_ref().map(|track| track.id) != self.keep;
+            if chunk.generation != self.generation || stale_epoch {
+                self.recycle(chunk);
+                return Ok(());
+            }
+            if chunk.kind == ChunkKind::QueueEnd {
+                self.recycle(chunk);
+                return self.queue_finished();
+            }
+            let Some(track) = chunk.track.clone() else {
+                self.recycle(chunk);
+                return Ok(());
+            };
+            if let Some(seconds) = self.pending_seek.take() {
+                // Déplacement demandé avant le premier bloc : la piste est reprise à la position.
+                self.recycle(chunk);
+                let frame = (seconds * f64::from(track.spec.sample_rate)) as u64;
+                return self.execute(Deferred::Start { item: track.item, frame, heard: false });
+            }
+            if !self.prepare_output(&track, &chunk)? {
+                self.recycle(chunk);
+                return Ok(());
+            }
+            self.chunk = Some(chunk);
+            self.offset = 0;
+        }
+        if self.need_preroll {
+            self.need_preroll = false;
+            if self.options.anti_pop && self.is_dop() {
+                let rate = self.output_spec.map_or(0, |spec| spec.sample_rate);
+                let frames = (u64::from(rate) * u64::from(self.options.dop_preroll_ms) / 1000) as usize;
+                return self.write_silence_frames(frames);
+            }
+        }
+        self.write_audio()?;
+        if matches!(self.quiesce, Quiesce::Fading(_)) && self.ramp.is_none() {
+            self.finish_fade();
+        }
+        let done = self.chunk.as_ref().is_some_and(|chunk| self.offset >= chunk.frames);
+        self.update_timeline()?;
+        if done && let Some(chunk) = self.chunk.take() {
+            self.recycle(chunk);
+        }
+        Ok(())
+    }
+
+    /// Le fondu de sortie est écrit : attendre que la carte l'ait joué.
+    fn finish_fade(&mut self) {
+        if let Quiesce::Fading(action) = std::mem::replace(&mut self.quiesce, Quiesce::None) {
+            self.quiesce = Quiesce::Draining { action, until: self.timeline.written, since: Instant::now() };
+        }
+    }
+
+    /// Écrit la suite du bloc courant : telle quelle, ou multipliée par le gain.
+    fn write_audio(&mut self) -> io::Result<()> {
+        let Some(chunk) = self.chunk.as_ref() else { return Ok(()) };
+        let Some(output) = self.output.as_mut() else { return Ok(()) };
+        let remaining = chunk.frames.saturating_sub(self.offset);
+        if remaining == 0 {
+            return Ok(());
+        }
+        let dsd = matches!(chunk.data, ChunkData::Dsd(_));
+        if dsd || (self.ramp.is_none() && self.gain >= 1.0) {
+            let Some(block) = chunk.block() else { return Ok(()) };
+            let consumed = output.write(&block, self.offset)?;
+            if consumed == 0 {
+                return Err(io::Error::other("La sortie n'a consommé aucune trame"));
+            }
+            self.offset += consumed;
+            self.timeline.written += consumed as u64;
+            if dsd {
+                // Ni volume ni fondu sur un flux DSD.
+                self.ramp = None;
+                self.gain = self.volume;
+            }
+            return Ok(());
+        }
+        // Gain : un morceau du bloc copié en flottants, écrit en entier ; il s'arrête à la fin
+        // d'une rampe (la suite peut repartir intacte, ou laisser place au silence).
+        let Some(spec) = chunk.track.as_ref().map(|track| track.spec) else { return Ok(()) };
+        if let Some(ramp) = self.ramp.as_mut()
+            && ramp.total == 0
+        {
+            ramp.total = ((spec.sample_rate * ramp.millis / 1000) as usize).max(1);
+        }
+        let count = remaining.min(GAIN_BLOCK).min(self.ramp.map_or(usize::MAX, |ramp| ramp.total - ramp.elapsed).max(1));
+        let bits = if let SampleFormat::Int { bits } = spec.format { bits } else { 32 };
+        let channels = usize::from(spec.channels);
+        self.scratch.resize_with(channels, Vec::new);
+        let (ramp, gain, offset) = (self.ramp, self.gain, self.offset);
+        let gain_at = |index: usize| ramp.map_or(gain, |ramp| ramp.gain(index));
+        let scale = 1.0 / (1u64 << (bits - 1)) as f32;
+        for (channel, target) in self.scratch.iter_mut().enumerate() {
+            target.clear();
+            match &chunk.data {
+                ChunkData::Int(planes) => target.extend(planes[channel][offset..offset + count].iter().enumerate().map(|(index, &sample)| sample as f32 * scale * gain_at(index))),
+                ChunkData::Float(planes) => target.extend(planes[channel][offset..offset + count].iter().enumerate().map(|(index, &sample)| sample * gain_at(index))),
+                ChunkData::Dsd(_) => {}
+            }
+        }
+        let block = AudioBlock { spec: AudioSpec { format: SampleFormat::Float, ..spec }, frames: count, planes: AudioPlanes::Float(&self.scratch) };
+        let mut done = 0;
+        while done < count {
+            let consumed = output.write(&block, done)?;
+            if consumed == 0 {
+                return Err(io::Error::other("La sortie n'a consommé aucune trame"));
+            }
+            done += consumed;
+        }
+        self.offset += count;
+        self.timeline.written += count as u64;
+        if let Some(mut ramp) = self.ramp {
+            ramp.elapsed += count;
+            if ramp.elapsed >= ramp.total {
+                self.gain = ramp.to;
+                self.ramp = None;
+            } else {
+                self.gain = ramp.gain(0);
+                self.ramp = Some(ramp);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_silence(&mut self) -> io::Result<()> {
+        let rate = self.output_spec.map_or(0, |spec| spec.sample_rate);
+        let frames = (u64::from(rate) * u64::from(SILENCE_MILLIS) / 1000).max(1) as usize;
+        self.write_silence_frames(frames)?;
+        self.update_timeline()
+    }
+
+    /// Écrit `frames` trames de silence (0x69 en DSD), hors de la position.
+    fn write_silence_frames(&mut self, frames: usize) -> io::Result<()> {
+        let (Some(output), Some(spec)) = (self.output.as_mut(), self.output_spec) else {
+            std::thread::park_timeout(Duration::from_millis(SILENCE_MILLIS.into()));
+            return Ok(());
+        };
+        // DSD : un multiple de 16 bits (deux octets par trame DoP).
+        let frames = if spec.format == SampleFormat::Dsd { frames.next_multiple_of(16) } else { frames.max(1) };
+        let reuse = matches!(&self.silence, Some((known, _, len)) if *known == spec && *len >= frames);
+        if !reuse {
+            let channels = usize::from(spec.channels);
+            let data = match spec.format {
+                SampleFormat::Dsd => ChunkData::Dsd(vec![vec![0x69; frames / 8]; channels]),
+                SampleFormat::Int { .. } => ChunkData::Int(vec![vec![0; frames]; channels]),
+                SampleFormat::Float => ChunkData::Float(vec![vec![0.0; frames]; channels]),
+            };
+            self.silence = Some((spec, data, frames));
+        }
+        let Some((_, data, _)) = &self.silence else { return Ok(()) };
+        let planes = match data {
+            ChunkData::Dsd(planes) => AudioPlanes::Dsd(planes),
+            ChunkData::Int(planes) => AudioPlanes::Int(planes),
+            ChunkData::Float(planes) => AudioPlanes::Float(planes),
+        };
+        let block = AudioBlock { spec, frames, planes };
+        let mut done = 0;
+        while done < frames {
+            let consumed = output.write(&block, done)?;
+            if consumed == 0 {
+                break;
+            }
+            done += consumed;
+        }
+        self.timeline.gaps.push((self.timeline.written, done as u64));
+        self.timeline.written += done as u64;
+        Ok(())
+    }
+
+    // ----- Sortie -----
+
+    /// Sortie prête pour la piste du bloc ; faux si la piste est reprise autrement.
+    fn prepare_output(&mut self, track: &Arc<TrackInfo>, chunk: &SampleChunk) -> io::Result<bool> {
+        let reuse = self.output.is_some() && self.output_spec == Some(track.spec);
+        if !reuse {
+            if self.output.is_some() {
+                // Format différent : jouer la fin de ce qui est écrit, puis rouvrir.
+                self.finish_audible()?;
+                self.release_output();
+            }
+            match self.open_output(track.spec)? {
+                Opened::Ready(output) => {
+                    self.output = Some(output);
+                    self.output_spec = Some(track.spec);
+                }
+                Opened::Renegotiate(plan, opened) => {
+                    if let Some((spec, output)) = opened {
+                        self.output = Some(output);
+                        self.output_spec = Some(spec);
+                    }
+                    let generation = self.next_generation();
+                    self.timeline = Timeline::new(1);
+                    self.last_start = Some((track.item, chunk.start_frame));
+                    let epoch = self.epoch;
+                    self.send(DecodeCommand::Start { generation, epoch, item: track.item, frame: chunk.start_frame, plan: Some(plan) });
+                    return Ok(false);
+                }
+            }
+            if let Some(output) = self.output.as_mut() {
+                output.set_dither(true);
+            }
+            self.timeline = Timeline::new(self.output.as_ref().map_or(1, |output| output.format().source_frames_per_hardware_frame()));
+            self.need_preroll = true;
+        }
+        let new_track = self.timeline.segments.back().is_none_or(|segment| segment.track.id != track.id);
+        if new_track {
+            let gapless = reuse && !self.timeline.segments.is_empty();
+            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written: self.timeline.written, base_frame: chunk.start_frame });
+            let quiet = self.quiet_item.take() == Some(track.item);
+            if !gapless {
+                lock(&self.queue).current = Some(track.item);
+                let hardware = self.output.as_ref().map(|output| output.format().clone());
+                if let (Some(hardware), false) = (hardware.clone(), quiet) {
+                    self.emit(PlayerEvent::TrackStarted { item: track.item, path: track.path.clone(), hardware, gapless: false });
+                }
+                let (item, path, spec) = (track.item, track.path.clone(), track.spec);
+                let duration = track.total_frames.map(|frames| frames as f64 / f64::from(spec.sample_rate.max(1)));
+                self.publish(|status| {
+                    status.state = PlaybackState::Playing;
+                    status.item = Some(item);
+                    status.path = Some(path);
+                    status.source = Some(spec);
+                    status.hardware = hardware;
+                    status.duration_seconds = duration;
+                    status.position_seconds = chunk.start_frame as f64 / f64::from(spec.sample_rate.max(1));
+                });
+            }
+        }
+        Ok(true)
+    }
+
+    /// Ouvre la sortie ; en exclusif, cherche une fréquence acceptée si la native est refusée.
+    fn open_output(&mut self, spec: AudioSpec) -> io::Result<Opened> {
+        let mut strict = self.options.output.clone();
+        strict.strict_exclusive = self.options.output.exclusive;
+        match (self.opener)(spec, &strict) {
+            Ok(output) => Ok(Opened::Ready(output)),
+            Err(_) if spec.format == SampleFormat::Dsd => {
+                // Ni natif ni DoP : PCM 176,4 kHz (192 kHz pour la famille 48 kHz).
+                let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
+                Ok(Opened::Renegotiate(OutputPlan { rate: None, dsd_pcm_rate: Some(rate) }, None))
+            }
+            Err(error) if strict.strict_exclusive && error.kind() == io::ErrorKind::Unsupported => {
+                for rate in candidate_rates(spec.sample_rate) {
+                    let converted = AudioSpec { sample_rate: rate, format: SampleFormat::Float, ..spec };
+                    if let Ok(output) = (self.opener)(converted, &strict) {
+                        return Ok(Opened::Renegotiate(OutputPlan { rate: Some(rate), dsd_pcm_rate: None }, Some((converted, output))));
+                    }
+                }
+                // Aucune fréquence acceptée en exclusif : repli partagé (conversion système).
+                Ok(Opened::Ready((self.opener)(spec, &self.options.output)?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Laisse jouer ce qui est écrit, puis signale la fin des pistes encore audibles.
+    fn finish_audible(&mut self) -> io::Result<()> {
+        if let Some(output) = self.output.as_mut() {
+            output.drain()?;
+        }
+        self.update_timeline()?;
+        while let Some(segment) = self.timeline.segments.pop_front() {
+            self.emit(PlayerEvent::TrackEnded { item: segment.track.item, path: segment.track.path.clone() });
+        }
+        Ok(())
+    }
+
+    fn queue_finished(&mut self) -> io::Result<()> {
+        self.finish_audible()?;
+        self.release_output();
+        self.active = false;
+        self.paused = false;
+        lock(&self.queue).current = None;
+        self.emit(PlayerEvent::QueueFinished);
+        self.publish(|status| status.state = PlaybackState::Idle);
+        Ok(())
+    }
+
+    fn stop_playback(&mut self) {
+        if let Some(output) = self.output.as_mut() {
+            let _ = output.flush();
+        }
+        self.release_output();
+        self.active = false;
+        self.paused = false;
+        self.hard_paused = false;
+        self.quiesce = Quiesce::None;
+        self.last_start = None;
+        self.pending_seek = None;
+        self.timeline = Timeline::default();
+        self.gain = self.volume;
+        self.ramp = None;
+        lock(&self.queue).current = None;
+        self.publish(|status| {
+            *status = PlayerStatus { last_error: status.last_error.take(), queued: status.queued, volume: status.volume, ..PlayerStatus::default() };
+        });
+    }
+
+    fn release_output(&mut self) {
+        if let Some(mut output) = self.output.take() {
+            let _ = output.close();
+        }
+        self.output_spec = None;
+        self.silence = None;
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        let segment = self.timeline.segments.front();
+        let (item, path) = (segment.map(|segment| segment.track.item), segment.map(|segment| segment.track.path.clone()));
+        let message = error.to_string();
+        self.emit(PlayerEvent::Error { item, path, message: message.clone() });
+        let generation = self.next_generation();
+        self.send(DecodeCommand::Stop { generation });
+        self.stop_playback();
+        self.publish(|status| status.last_error = Some(message));
+    }
+
+    /// Lit l'horloge, bascule sur la piste suivante quand elle devient audible, publie l'état.
+    fn update_timeline(&mut self) -> io::Result<()> {
+        let Some(output) = self.output.as_ref() else { return Ok(()) };
+        let played_hardware = output.played_frames()?;
+        let sampled_at = Instant::now();
+        let latency = output.latency_frames()?;
+        let played = played_hardware * self.timeline.ratio.max(1);
+        while self.timeline.segments.len() > 1 && self.timeline.segments.get(1).is_some_and(|next| played >= next.start_written) {
+            if let Some(finished) = self.timeline.segments.pop_front() {
+                self.events.publish(PlayerEvent::TrackEnded { item: finished.track.item, path: finished.track.path.clone() });
+            }
+            if let Some(started) = self.timeline.segments.front() {
+                lock(&self.queue).current = Some(started.track.item);
+                self.events.publish(PlayerEvent::TrackStarted { item: started.track.item, path: started.track.path.clone(), hardware: output.format().clone(), gapless: true });
+            }
+        }
+        let Some(segment) = self.timeline.segments.front() else { return Ok(()) };
+        let rate = f64::from(segment.track.spec.sample_rate.max(1));
+        let frame = segment.base_frame + self.timeline.audio_at(played).saturating_sub(self.timeline.audio_at(segment.start_written));
+        let (position, duration) = (frame as f64 / rate, segment.track.total_frames.map(|frames| frames as f64 / rate));
+        let (item, path, spec) = (segment.track.item, segment.track.path.clone(), segment.track.spec);
+        let state = if self.paused { PlaybackState::Paused } else { PlaybackState::Playing };
+        let buffered = self.ring.queued_micros.load(Ordering::Acquire) as f64 / 1e6;
+        self.publish(|status| {
+            if status.item != Some(item) {
+                status.item = Some(item);
+                status.path = Some(path);
+                status.source = Some(spec);
+                status.duration_seconds = duration;
+            }
+            status.state = state;
+            status.position_seconds = position;
+            status.played_hardware_frames = played_hardware;
+            status.clock_sampled_at = Some(sampled_at);
+            status.latency_frames = latency;
+            status.buffered_seconds = buffered;
+        });
+        Ok(())
+    }
+}
+
+/// Fréquences essayées quand la carte refuse `rate` en exclusif : multiples de la même
+/// famille (44,1 ou 48 kHz) au-dessus, puis en dessous, puis l'autre famille.
+pub(super) fn candidate_rates(rate: u32) -> Vec<u32> {
+    let family_44 = [44_100, 88_200, 176_400, 352_800];
+    let family_48 = [48_000, 96_000, 192_000, 384_000];
+    let (same, other) = if rate.is_multiple_of(11_025) { (family_44, family_48) } else { (family_48, family_44) };
+    let mut rates: Vec<u32> = same.iter().copied().filter(|&candidate| candidate > rate).collect();
+    rates.extend(same.iter().rev().copied().filter(|&candidate| candidate < rate));
+    rates.extend(other.iter().copied().filter(|&candidate| candidate >= rate));
+    rates.extend(other.iter().rev().copied().filter(|&candidate| candidate < rate));
+    rates.retain(|&candidate| candidate != rate);
+    rates
+}

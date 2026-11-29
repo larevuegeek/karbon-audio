@@ -1,0 +1,117 @@
+// Référence v1 du 20 octobre 2026, avant optimisation. Ne pas modifier.
+//! Reconnaissance MPEG Audio par trois en-têtes cohérents dans une tranche bornée.
+//! Aucun décodage audio ni lecture de fichier dans ce module.
+
+use crate::source::codec::AudioCodec;
+
+use crate::source::format::{AudioFormatResult, AudioFileFormat, detect_audio_format};
+
+/// Identifie le layer d'un en-tête plausible, sans confirmer les trames suivantes.
+pub(super) fn detect_mpeg_codec(header: &[u8]) -> AudioCodec {
+    let Some(header) = header.get(..4) else {
+        return AudioCodec::Unknown;
+    };
+    if detect_audio_format(header) != AudioFormatResult::Candidate(AudioFileFormat::MpegAudio) {
+        return AudioCodec::Unknown;
+    }
+
+    // Les bits 2 et 1 du deuxième octet donnent le layer : 11, 10 ou 01.
+    match (header[1] & 0x06) >> 1 {
+        0b11 => AudioCodec::Mp1,
+        0b10 => AudioCodec::Mp2,
+        0b01 => AudioCodec::Mp3,
+        _ => AudioCodec::Unknown,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct FrameHint {
+    pub(super) version_bits: u8,
+    pub(super) layer: u8,
+    pub(super) bitrate: u32,
+    pub(super) sample_rate: u32,
+    pub(super) length: usize,
+}
+
+pub(super) fn frame_hint(bytes: &[u8]) -> Option<FrameHint> {
+    if detect_audio_format(bytes) != AudioFormatResult::Candidate(AudioFileFormat::MpegAudio) {
+        return None;
+    }
+
+    let version_bits = (bytes[1] >> 3) & 3;
+    let layer = 4 - ((bytes[1] >> 1) & 3);
+    let bitrate_index = (bytes[2] >> 4) as usize;
+    // Le free format reste candidat dans notre détecteur, mais sa longueur ne peut
+    // pas être calculée avec ces tables. Cette recherche ne confirme pas ce cas.
+    if bitrate_index == 0 {
+        return None;
+    }
+    let rates = match (version_bits == 3, layer) {
+        (true, 1) => [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        (true, 2) => [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        (true, _) => [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+        (false, 1) => [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        (false, _) => [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    };
+    let bitrate = rates[bitrate_index] * 1000;
+    let divisor = match version_bits {
+        3 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let sample_rate = [44_100, 48_000, 32_000][((bytes[2] >> 2) & 3) as usize] / divisor;
+    let padding = u32::from((bytes[2] >> 1) & 1);
+    // Layer I : slots de 4 octets. Layers II/III : slots d'un octet.
+    // Longueur totale, y compris les 4 octets de l'en-tête.
+    let length = match layer {
+        1 => (12 * bitrate / sample_rate + padding) * 4,
+        3 if version_bits != 3 => 72 * bitrate / sample_rate + padding,
+        _ => 144 * bitrate / sample_rate + padding,
+    } as usize;
+
+    Some(FrameHint { version_bits, layer, bitrate, sample_rate, length })
+}
+
+pub(super) fn three_headers(window: &[u8], first: usize) -> Option<[usize; 3]> {
+    let reference = frame_hint(window.get(first..first + 4)?)?;
+    let mut positions = [first; 3];
+    let mut position = first;
+    for next in positions.iter_mut().skip(1) {
+        let current = frame_hint(window.get(position..position + 4)?)?;
+        position += current.length;
+        let following = frame_hint(window.get(position..position + 4)?)?;
+        if following.version_bits != reference.version_bits
+            || following.layer != reference.layer
+            || following.sample_rate != reference.sample_rate
+        {
+            return None;
+        }
+        // Le débit et le padding peuvent varier entre deux trames (VBR).
+        *next = position;
+    }
+    Some(positions)
+}
+
+/// Cherche la première suite de trois en-têtes aux positions annoncées.
+/// La cohérence des en-têtes ne valide pas le contenu des trames ni leur CRC.
+pub(super) fn find_mpeg_frame_sequence(window: &[u8]) -> Option<[usize; 3]> {
+    window.windows(4).enumerate()
+        .find_map(|(index, _)| three_headers(window, index))
+}
+
+/// Indice conservateur de texte UTF-16LE, utilisé seulement après une recherche
+/// MPEG infructueuse. FF FE seul reste un en-tête MPEG potentiellement valide.
+pub(super) fn looks_like_utf16le_text(window: &[u8]) -> bool {
+    if !window.starts_with(&[0xFF, 0xFE]) { return false; }
+    let mut units: Vec<_> = window[2..].chunks_exact(2).take(256)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    if units.len() < 6 { return false; }
+    // La fenêtre peut couper une paire de substitution UTF-16.
+    if units.last().is_some_and(|value| (0xD800..=0xDBFF).contains(value)) { units.pop(); }
+    if units.iter().filter(|&&value| value <= 0xFF).count() * 4 < units.len() * 3 {
+        return false;
+    }
+    char::decode_utf16(units).all(|item| item.is_ok_and(|ch| {
+        !ch.is_control() || matches!(ch, '\t' | '\r' | '\n')
+    }))
+}

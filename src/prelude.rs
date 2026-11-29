@@ -1,0 +1,27 @@
+//! L'essentiel en un import : `use karbon_audio::prelude::*;`
+//!
+//! Lecture des fichiers (décodage, tags, métadonnées), bibliothèque (scan, fiches),
+//! streaming HTTP et transcodage (`transcode`), lecteur local (`player`).
+
+pub use crate::decoder::{AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, list_audio_tracks, open_audio_decoder, open_audio_track};
+pub use crate::library::{LibraryScanner, LibraryTrack, ScanCancel, ScanEvent, ScanProgress, ScanSummary, TrackRef, scan_file};
+pub use crate::metadata::{AudioMetadata, AudioProperties, read_metadata, read_track_metadata};
+pub use crate::source::codec::AudioCodec;
+pub use crate::source::format::AudioFileFormat;
+pub use crate::tags::{Picture, PictureKind, TagKey, Tags, WriteOptions, load_picture, read_tags, write_tags};
+
+#[cfg(feature = "transcode")]
+pub use crate::resampler::ResamplerQuality;
+#[cfg(feature = "transcode")]
+pub use crate::streaming::{AudioStream, StreamFormat, StreamOptions, open_stream};
+#[cfg(feature = "transcode")]
+pub use crate::transcoder::{TranscodeContainer, TranscodeOptions, Transcoder, transcode_file};
+
+#[cfg(feature = "output")]
+pub use crate::output::{HardwareFormat, OutputDevice, OutputOptions, list_output_devices};
+
+#[cfg(feature = "player")]
+pub use crate::player::{
+    AudioPlayer, CrossfadeSettings, EventSubscription, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
+    ReplayGainSettings, RepeatMode,
+};

@@ -1,0 +1,650 @@
+//! Thread de décodage (producteur) : décode la file sans s'arrêter entre les pistes et
+//! remplit le tampon jusqu'à la durée voulue. Dès qu'une piste commence, la suivante est
+//! ouverte dans un thread à part (et lue en mémoire si elle tient dans le budget de
+//! préchargement) : un disque de NAS en veille ou un partage lent ne retarde pas
+//! l'enchaînement.
+//!
+//! La file est partagée ([`QueueModel`]) : la piste suivante y est lue au moment de
+//! l'enchaîner. Quand elle change, la sortie indique la lecture entendue ; si le décodage
+//! l'a déjà dépassée (piste suivante décodée d'avance), il reprend juste après elle, sous
+//! une nouvelle époque, et la sortie jette les blocs devenus faux : rien ne s'entend.
+//!
+//! Fondu enchaîné : à l'approche de la fin d'une piste, la suivante est ouverte et mélangée
+//! (courbes à puissance constante) dans les derniers blocs de la première.
+
+use super::play_queue::{QueueItem, QueueItemId, SharedQueue, lock};
+use super::player_events::EventHub;
+use super::player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};
+use super::sample_chunk::{ChunkKind, SampleChunk};
+use super::spsc_queue::{Consumer, Producer};
+use super::track_source::{OutputPlan, PreparedTrack, TrackSource, prepare_track, replay_gain_db};
+use super::{PlayerEvent, PlayerStatus};
+use crate::decoder::{AudioSpec, SampleFormat};
+use crate::tags::TagKey;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{JoinHandle, Thread};
+use std::time::Duration;
+
+/// État partagé entre les deux threads, hors des files.
+pub(super) struct RingState {
+    /// Durée d'audio en attente dans la file pleine, en microsecondes.
+    pub queued_micros: AtomicU64,
+    pub decode_thread: OnceLock<Thread>,
+    pub output_thread: OnceLock<Thread>,
+}
+
+impl RingState {
+    pub(super) fn new() -> Self {
+        Self { queued_micros: AtomicU64::new(0), decode_thread: OnceLock::new(), output_thread: OnceLock::new() }
+    }
+
+    pub(super) fn wake_output(&self) {
+        if let Some(thread) = self.output_thread.get() {
+            thread.unpark();
+        }
+    }
+
+    pub(super) fn wake_decoder(&self) {
+        if let Some(thread) = self.decode_thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum DecodeCommand {
+    /// Décode l'entrée `item` à partir de la trame `frame` (trames jouées) : lecture, saut,
+    /// déplacement, reprise. `plan` : conversion désormais imposée par la sortie pour le
+    /// format source de cette piste.
+    Start { generation: u64, epoch: u64, item: QueueItemId, frame: u64, plan: Option<OutputPlan> },
+    /// La file a changé ; `keep` : lecture entendue, à garder.
+    QueueChanged { epoch: u64, keep: u64 },
+    Stop { generation: u64 },
+    SetReplayGain(ReplayGainSettings),
+    SetCrossfade(Option<CrossfadeSettings>),
+    Shutdown,
+}
+
+/// Lecture commencée : de quoi la reprendre et la comparer à ses voisines.
+struct Started {
+    instance: u64,
+    item: QueueItemId,
+    /// Place de l'entrée dans la file à son début (pour retrouver la suivante si elle est retirée).
+    index: usize,
+    album: Option<String>,
+}
+
+/// Ouverture anticipée de la piste suivante.
+struct Pending {
+    item: QueueItem,
+    handle: JoinHandle<io::Result<PreparedTrack>>,
+}
+
+/// Piste en cours de décodage.
+struct Active {
+    source: TrackSource,
+    item: QueueItemId,
+    index: usize,
+    album: Option<String>,
+    /// Position de la prochaine trame (trames jouées).
+    position: u64,
+}
+
+/// Fondu en cours : la piste suivante, mélangée à la fin de la courante à partir de la
+/// trame `start` (trames de la courante), sur `length` trames.
+struct Fade {
+    next: Active,
+    /// Échantillons de la suivante pas encore mélangés.
+    buffer: Vec<Vec<f32>>,
+    start: u64,
+    length: u64,
+    scratch: SampleChunk,
+}
+
+/// Plus petite durée d'un bloc envoyé à la sortie (les petits blocs du décodeur sont réunis).
+const CHUNK_MILLIS: u32 = 50;
+/// Lectures commencées dont on garde la trace.
+const HISTORY: usize = 64;
+
+pub(super) struct DecodeThread {
+    commands: Receiver<DecodeCommand>,
+    events: Arc<EventHub>,
+    status: Arc<Mutex<PlayerStatus>>,
+    queue: SharedQueue,
+    filled: Producer<SampleChunk>,
+    free: Consumer<SampleChunk>,
+    ring: Arc<RingState>,
+    options: PlayerOptions,
+    generation: u64,
+    epoch: u64,
+    current: Option<Active>,
+    /// Bloc en cours de remplissage.
+    chunk: Option<SampleChunk>,
+    /// Blocs prêts, en attente de place dans la file (dans l'ordre).
+    outbox: VecDeque<SampleChunk>,
+    fade: Option<Fade>,
+    /// Entrée illisible : on reprendra après elle (identifiant, place dans la file).
+    skip_from: Option<(QueueItemId, usize)>,
+    history: VecDeque<Started>,
+    pending: Option<Pending>,
+    plans: Vec<(AudioSpec, OutputPlan)>,
+    next_instance: u64,
+    /// Fin de file déjà signalée à la sortie.
+    end_sent: bool,
+    /// Rien à décoder après la piste courante.
+    exhausted: bool,
+    /// Octets préchargés de la piste courante (budget de la suivante).
+    current_preloaded: u64,
+    /// Fréquence du flux en fondu enchaîné (les pistes suivantes y sont ramenées).
+    stream_rate: Option<u32>,
+}
+
+impl DecodeThread {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        commands: Receiver<DecodeCommand>,
+        events: Arc<EventHub>,
+        status: Arc<Mutex<PlayerStatus>>,
+        queue: SharedQueue,
+        filled: Producer<SampleChunk>,
+        free: Consumer<SampleChunk>,
+        ring: Arc<RingState>,
+        options: PlayerOptions,
+    ) -> Self {
+        Self {
+            commands,
+            events,
+            status,
+            queue,
+            filled,
+            free,
+            ring,
+            options,
+            generation: 0,
+            epoch: 0,
+            current: None,
+            chunk: None,
+            outbox: VecDeque::new(),
+            fade: None,
+            skip_from: None,
+            history: VecDeque::new(),
+            pending: None,
+            plans: Vec::new(),
+            next_instance: 1,
+            end_sent: true,
+            exhausted: true,
+            current_preloaded: 0,
+            stream_rate: None,
+        }
+    }
+
+    fn target_micros(&self) -> u64 {
+        (f64::from(self.options.buffer_seconds.max(0.2)) * 1e6) as u64
+    }
+
+    fn error(&self, item: QueueItemId, path: &std::path::Path, error: &io::Error) {
+        self.events.publish(PlayerEvent::Error { item: Some(item), path: Some(path.to_path_buf()), message: error.to_string() });
+    }
+
+    pub(super) fn run(mut self) {
+        loop {
+            let idle = self.current.is_none() && self.chunk.is_none() && self.outbox.is_empty() && self.end_sent;
+            let command = if idle {
+                Some(self.commands.recv().unwrap_or(DecodeCommand::Shutdown))
+            } else {
+                match self.commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(DecodeCommand::Shutdown),
+                }
+            };
+            match command {
+                Some(DecodeCommand::Shutdown) => break,
+                Some(command) => {
+                    self.handle(command);
+                    continue;
+                }
+                None => {}
+            }
+            // Bloc complet : dans la boîte d'envoi ; elle se vide dans la file dans l'ordre.
+            let ready = self.chunk.as_ref().is_some_and(|chunk| chunk.end_of_track || self.chunk_ready(chunk));
+            if ready && let Some(chunk) = self.chunk.take() {
+                self.outbox.push_back(chunk);
+            }
+            if let Some(chunk) = self.outbox.pop_front() {
+                if let Err(chunk) = self.push(chunk) {
+                    self.outbox.push_front(chunk);
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                continue;
+            }
+            if self.current.is_none() {
+                if let Some(chunk) = self.chunk.take() {
+                    self.outbox.push_back(chunk);
+                    continue;
+                }
+                if !self.exhausted {
+                    self.start_following();
+                }
+                if self.current.is_none() && !self.end_sent {
+                    self.send_queue_end();
+                }
+                continue;
+            }
+            if self.ring.queued_micros.load(Ordering::Acquire) >= self.target_micros() {
+                std::thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+            self.decode_step();
+        }
+    }
+
+    fn chunk_ready(&self, chunk: &SampleChunk) -> bool {
+        let rate = chunk.track.as_ref().map_or(48_000, |track| track.spec.sample_rate);
+        chunk.frames as u64 >= u64::from(rate) * u64::from(CHUNK_MILLIS) / 1000
+    }
+
+    /// Publie un bloc ; le rend si la file est pleine.
+    fn push(&mut self, chunk: SampleChunk) -> Result<(), SampleChunk> {
+        let duration = chunk.duration_micros();
+        self.filled.push(chunk)?;
+        self.ring.queued_micros.fetch_add(duration, Ordering::AcqRel);
+        self.ring.wake_output();
+        Ok(())
+    }
+
+    fn send_queue_end(&mut self) {
+        let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
+        chunk.kind = ChunkKind::QueueEnd;
+        chunk.generation = self.generation;
+        chunk.epoch = self.epoch;
+        chunk.track = None;
+        chunk.frames = 0;
+        if self.push(chunk).is_ok() {
+            self.end_sent = true;
+        }
+    }
+
+    fn new_chunk(&mut self, active: &Active) -> SampleChunk {
+        let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
+        chunk.reset(self.generation, self.epoch, &active.source.info, active.position);
+        chunk
+    }
+
+    /// Décode un bloc de la piste courante (mélangé à la suivante pendant un fondu).
+    fn decode_step(&mut self) {
+        let Some(mut active) = self.current.take() else { return };
+        let mut chunk = match self.chunk.take() {
+            Some(chunk) => chunk,
+            None => self.new_chunk(&active),
+        };
+        let before = chunk.frames;
+        let first_frame = active.position;
+        let result = active.source.fill(&mut chunk);
+        let added = chunk.frames - before;
+        active.position += added as u64;
+        if self.fade.is_some() {
+            self.mix_fade(&mut chunk, before, added, first_frame);
+        }
+        match result {
+            Ok(true) => {
+                self.chunk = Some(chunk);
+                self.current = Some(active);
+                self.maybe_start_fade();
+            }
+            Ok(false) | Err(_) => {
+                if let Err(error) = &result {
+                    // Piste illisible en cours de route : ce qui est décodé est joué, puis la suivante.
+                    self.error(active.item, &active.source.info.path, error);
+                }
+                chunk.end_of_track = true;
+                self.chunk = Some(chunk);
+                self.current_preloaded = 0;
+                match self.fade.take() {
+                    Some(fade) => self.finish_fade(fade),
+                    None => self.after(&active),
+                }
+            }
+        }
+    }
+
+    /// Après la piste `active` : la suivante de la file (ou la fin).
+    fn after(&mut self, active: &Active) {
+        let next = lock(&self.queue).after(active.item, active.index);
+        match next {
+            Some(item) => {
+                let prepared = self.take_prepared(&item);
+                if let Err(error) = prepared.and_then(|prepared| self.open(prepared, &item, 0, active.album.as_deref())) {
+                    self.error(item.id, &item.path, &error);
+                    // Entrée illisible : on tentera la suivante au prochain tour.
+                    self.skip_from = Some((item.id, self.index_of(item.id)));
+                    self.exhausted = false;
+                }
+            }
+            None => self.exhausted = true,
+        }
+    }
+
+    fn index_of(&self, id: QueueItemId) -> usize {
+        lock(&self.queue).index_of(id).unwrap_or(0)
+    }
+
+    /// Reprise après une entrée illisible.
+    fn start_following(&mut self) {
+        let Some((id, index)) = self.skip_from.take() else {
+            self.exhausted = true;
+            return;
+        };
+        let next = lock(&self.queue).after(id, index + 1);
+        match next {
+            Some(item) if item.id != id => {
+                let prepared = self.take_prepared(&item);
+                if let Err(error) = prepared.and_then(|prepared| self.open(prepared, &item, 0, None)) {
+                    self.error(item.id, &item.path, &error);
+                    self.skip_from = Some((item.id, self.index_of(item.id)));
+                }
+            }
+            _ => self.exhausted = true,
+        }
+    }
+
+    /// Piste préparée d'avance si c'est bien celle-là, sinon ouverte maintenant.
+    fn take_prepared(&mut self, item: &QueueItem) -> io::Result<PreparedTrack> {
+        match self.pending.take() {
+            Some(pending) if pending.item == *item => pending.handle.join().unwrap_or_else(|_| Err(io::Error::other("Préparation interrompue"))),
+            _ => prepare_track(&item.path, item.track, 0),
+        }
+    }
+
+    /// Crée la source d'une piste préparée et la rend courante.
+    fn open(&mut self, prepared: PreparedTrack, item: &QueueItem, frame: u64, previous_album: Option<&str>) -> io::Result<()> {
+        let active = self.make_active(prepared, item, previous_album)?;
+        self.current = Some(active);
+        if frame > 0
+            && let Some(active) = self.current.as_mut()
+        {
+            active.position = active.source.seek(frame)?;
+        }
+        self.end_sent = false;
+        self.exhausted = false;
+        self.spawn_pending();
+        Ok(())
+    }
+
+    fn make_active(&mut self, prepared: PreparedTrack, item: &QueueItem, previous_album: Option<&str>) -> io::Result<Active> {
+        let source_spec = prepared.decoder.spec();
+        let album = prepared.tags.get(&TagKey::Album).map(str::to_string);
+        let gain = self.gain_db(&prepared, album.as_deref(), previous_album);
+        let plan = self.plans.iter().find(|(spec, _)| *spec == source_spec).map(|(_, plan)| *plan).unwrap_or_default();
+        let pcm = source_spec.format != SampleFormat::Dsd;
+        let crossfade = self.options.crossfade.is_some() && pcm;
+        let fixed_rate = self.options.output_rate.or(if crossfade { self.stream_rate } else { None });
+        let instance = self.next_instance;
+        self.next_instance += 1;
+        self.current_preloaded = prepared.preloaded;
+        let source = TrackSource::new(instance, item.id, prepared, plan, fixed_rate, gain, self.options.resampler_quality, crossfade)?;
+        if crossfade {
+            self.stream_rate = Some(source.info.spec.sample_rate);
+        }
+        let index = self.index_of(item.id);
+        self.history.push_back(Started { instance, item: item.id, index, album: album.clone() });
+        while self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        Ok(Active { source, item: item.id, index, album, position: 0 })
+    }
+
+    fn gain_db(&self, prepared: &PreparedTrack, album: Option<&str>, previous_album: Option<&str>) -> Option<f32> {
+        let settings = &self.options.replay_gain;
+        let use_album = match settings.mode {
+            ReplayGainMode::Off => return None,
+            ReplayGainMode::Track => false,
+            ReplayGainMode::Album => true,
+            // Même album que la piste précédente : écoute d'un album en entier.
+            ReplayGainMode::Smart => album.is_some() && previous_album == album,
+        };
+        replay_gain_db(&prepared.tags, use_album, settings)
+    }
+
+    /// Ouvre en tâche de fond l'entrée qui suit la piste courante.
+    fn spawn_pending(&mut self) {
+        let Some(active) = self.current.as_ref() else { return };
+        let Some(next) = lock(&self.queue).after(active.item, active.index) else {
+            self.pending = None;
+            return;
+        };
+        if self.pending.as_ref().is_some_and(|pending| pending.item == next) {
+            return;
+        }
+        let budget = self.options.preload_bytes.saturating_sub(self.current_preloaded);
+        let (path, track) = (next.path.clone(), next.track);
+        self.pending = std::thread::Builder::new()
+            .name("karbon-audio-preload".into())
+            .spawn(move || prepare_track(&path, track, budget))
+            .ok()
+            .map(|handle| Pending { item: next, handle });
+    }
+
+    /// Fondu : commence quand il reste moins que sa durée dans la piste courante.
+    fn maybe_start_fade(&mut self) {
+        let Some(settings) = self.options.crossfade else { return };
+        if self.fade.is_some() {
+            return;
+        }
+        let Some(active) = self.current.as_ref() else { return };
+        let spec = active.source.info.spec;
+        let Some(total) = active.source.info.total_frames else { return };
+        let length = (u64::from(settings.duration_ms) * u64::from(spec.sample_rate) / 1000).min(total);
+        // La suivante s'ouvre une seconde avant le début du fondu (les blocs du décodeur
+        // peuvent être grands) ; le mélange commence à la trame exacte.
+        let lookahead = u64::from(spec.sample_rate);
+        if spec.format != SampleFormat::Float || active.position + length + lookahead < total || length == 0 {
+            return;
+        }
+        let (item, index, album) = (active.item, active.index, active.album.clone());
+        let Some(next) = lock(&self.queue).after(item, index) else { return };
+        let prepared = match self.take_prepared(&next) {
+            Ok(prepared) => prepared,
+            Err(_) => return, // Erreur signalée à l'enchaînement normal.
+        };
+        // Même album : pas de fondu, la suivante reste prête pour l'enchaînement sans blanc.
+        let next_album = prepared.tags.get(&TagKey::Album).map(str::to_string);
+        let same_album = settings.skip_same_album && album.is_some() && album == next_album;
+        let compatible = prepared.decoder.spec().format != SampleFormat::Dsd && prepared.decoder.spec().channels == spec.channels;
+        if same_album || !compatible {
+            self.repend(next, prepared);
+            return;
+        }
+        match self.make_active(prepared, &next, album.as_deref()) {
+            Ok(next_active) if next_active.source.info.spec == spec => {
+                let channels = usize::from(spec.channels);
+                let position = self.current.as_ref().map_or(total, |active| active.position);
+                // Fondu commencé en retard (piste plus courte que prévu) : sur ce qui reste.
+                let start = (total - length).max(position);
+                let length = (total - start).max(1);
+                self.fade = Some(Fade { next: next_active, buffer: vec![Vec::new(); channels], start, length, scratch: SampleChunk::empty() });
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    /// Remet une piste préparée de côté pour l'enchaînement normal.
+    fn repend(&mut self, item: QueueItem, prepared: PreparedTrack) {
+        let handle = std::thread::spawn(move || Ok(prepared));
+        self.pending = Some(Pending { item, handle });
+    }
+
+    /// Mélange la piste suivante dans les `added` trames du bloc à partir de `before`
+    /// (`first_frame` : position de la première dans la piste courante).
+    fn mix_fade(&mut self, chunk: &mut SampleChunk, before: usize, added: usize, first_frame: u64) {
+        let Some(fade) = self.fade.as_mut() else { return };
+        // Trames du bloc dans la zone de fondu.
+        let skip = fade.start.saturating_sub(first_frame).min(added as u64) as usize;
+        let (before, added, offset) = (before + skip, added - skip, (first_frame + skip as u64).saturating_sub(fade.start));
+        if added == 0 {
+            return;
+        }
+        // Assez d'échantillons de la suivante.
+        while fade.buffer.first().map_or(0, Vec::len) < added {
+            fade.scratch.reset(self.generation, self.epoch, &fade.next.source.info, fade.next.position);
+            match fade.next.source.fill(&mut fade.scratch) {
+                Ok(more) => {
+                    if let Some(planes) = fade.scratch.float_planes() {
+                        for (buffer, plane) in fade.buffer.iter_mut().zip(planes) {
+                            buffer.extend_from_slice(&plane[..fade.scratch.frames]);
+                        }
+                    }
+                    fade.next.position += fade.scratch.frames as u64;
+                    if !more {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let available = fade.buffer.first().map_or(0, Vec::len).min(added);
+        if let super::sample_chunk::ChunkData::Float(planes) = &mut chunk.data {
+            for (plane, buffer) in planes.iter_mut().zip(fade.buffer.iter_mut()) {
+                for index in 0..added {
+                    let progress = ((offset + index as u64) as f32 / fade.length as f32).min(1.0);
+                    let angle = progress * std::f32::consts::FRAC_PI_2;
+                    let incoming = if index < available { buffer[index] } else { 0.0 };
+                    let sample = &mut plane[before + index];
+                    *sample = *sample * angle.cos() + incoming * angle.sin();
+                }
+                buffer.drain(..available);
+            }
+        }
+    }
+
+    /// Fin de la piste en fondu : la suivante, déjà entamée, devient la courante.
+    fn finish_fade(&mut self, fade: Fade) {
+        let mut next = fade.next;
+        // Ce qui reste de la suivante non mélangé : son premier bloc propre.
+        let leftover = fade.buffer.first().map_or(0, Vec::len);
+        let consumed = next.position - leftover as u64;
+        let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
+        chunk.reset(self.generation, self.epoch, &next.source.info, consumed);
+        chunk.append_float(&fade.buffer);
+        next.position = consumed + leftover as u64;
+        // Le bloc de fin de la précédente part d'abord.
+        if let Some(previous) = self.chunk.take() {
+            self.outbox.push_back(previous);
+        }
+        self.chunk = Some(chunk);
+        self.current = Some(next);
+        self.spawn_pending();
+    }
+
+    fn publish_queue(&self) {
+        let queued = {
+            let queue = lock(&self.queue);
+            match self.current.as_ref().and_then(|active| queue.index_of(active.item)) {
+                Some(index) => queue.items.len() - index - 1,
+                None => queue.items.len(),
+            }
+        };
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).queued = queued;
+    }
+
+    /// Abandonne ce qui est en cours.
+    fn discard(&mut self) {
+        self.chunk = None;
+        self.outbox.clear();
+        self.current = None;
+        self.fade = None;
+        self.current_preloaded = 0;
+        self.skip_from = None;
+    }
+
+    fn handle(&mut self, command: DecodeCommand) {
+        match command {
+            DecodeCommand::Start { generation, epoch, item, frame, plan } => {
+                self.generation = generation;
+                self.epoch = epoch;
+                self.discard();
+                self.stream_rate = None;
+                let entry = lock(&self.queue).items.iter().find(|entry| entry.id == item).cloned();
+                match entry {
+                    Some(entry) => {
+                        let prepared = self.take_prepared(&entry);
+                        let result = prepared.and_then(|prepared| {
+                            if let Some(plan) = plan {
+                                let spec = prepared.decoder.spec();
+                                self.plans.retain(|(known, _)| *known != spec);
+                                self.plans.push((spec, plan));
+                            }
+                            self.open(prepared, &entry, frame, None)
+                        });
+                        if let Err(error) = result {
+                            self.error(entry.id, &entry.path, &error);
+                            self.skip_from = Some((entry.id, self.index_of(entry.id)));
+                            self.exhausted = false;
+                            self.end_sent = false;
+                        }
+                    }
+                    None => {
+                        self.exhausted = true;
+                        self.end_sent = false;
+                    }
+                }
+            }
+            DecodeCommand::QueueChanged { epoch, keep } => self.queue_changed(epoch, keep),
+            DecodeCommand::Stop { generation } => {
+                self.generation = generation;
+                self.discard();
+                self.pending = None;
+                self.exhausted = true;
+                self.end_sent = true;
+            }
+            DecodeCommand::SetReplayGain(settings) => self.options.replay_gain = settings,
+            DecodeCommand::SetCrossfade(settings) => {
+                self.options.crossfade = settings;
+                if settings.is_none() {
+                    self.stream_rate = None;
+                }
+            }
+            DecodeCommand::Shutdown => {}
+        }
+        self.publish_queue();
+    }
+
+    /// File modifiée : on garde la lecture `keep` ; si le décodage l'a dépassée, il reprend
+    /// juste après elle, d'après la nouvelle file.
+    fn queue_changed(&mut self, epoch: u64, keep: u64) {
+        self.epoch = epoch;
+        let decoding_keep = self.current.as_ref().is_some_and(|active| active.source.info.id == keep);
+        if decoding_keep {
+            // La suivante a pu changer : fondu commencé abandonné, préparation refaite.
+            let next = self.current.as_ref().and_then(|active| lock(&self.queue).after(active.item, active.index));
+            if self.fade.as_ref().is_some_and(|fade| Some(fade.next.item) != next.as_ref().map(|item| item.id)) {
+                self.fade = None;
+            }
+            self.spawn_pending();
+            return;
+        }
+        let Some(kept) = self.history.iter().position(|started| started.instance == keep) else { return };
+        let (item, index, album) = (self.history[kept].item, self.history[kept].index, self.history[kept].album.clone());
+        self.history.truncate(kept + 1);
+        self.discard();
+        let next = lock(&self.queue).after(item, index);
+        match next {
+            Some(next) => {
+                let prepared = self.take_prepared(&next);
+                if let Err(error) = prepared.and_then(|prepared| self.open(prepared, &next, 0, album.as_deref())) {
+                    self.error(next.id, &next.path, &error);
+                    self.skip_from = Some((next.id, self.index_of(next.id)));
+                    self.exhausted = false;
+                }
+            }
+            None => {
+                self.exhausted = true;
+            }
+        }
+        self.end_sent = false;
+    }
+}

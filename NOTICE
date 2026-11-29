@@ -1,0 +1,118 @@
+Karbon Audio includes code derived from third-party projects.
+
+Musepack decoder (src/decoder/musepack/): ported from libmpcdec, part of the Musepack
+reference implementation (https://www.musepack.net/), distributed under the BSD license:
+
+  Copyright (c) 2005-2009, The Musepack Development Team
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are
+  met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following
+    disclaimer in the documentation and/or other materials provided
+    with the distribution.
+
+  * Neither the name of the The Musepack Development Team nor the
+    names of its contributors may be used to endorse or promote
+    products derived from this software without specific prior
+    written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Speex decoder (src/decoder/speex/): ported from libspeex 1.2.1, the Speex reference
+implementation (https://www.speex.org/), distributed under the BSD license:
+
+  Copyright 2002-2008   Xiph.org Foundation
+  Copyright 2002-2008   Jean-Marc Valin
+  Copyright 2005-2007   Analog Devices Inc.
+  Copyright 2005-2008   Commonwealth Scientific and Industrial Research
+                        Organisation (CSIRO)
+  Copyright 1993, 2002, 2006 David Rowe
+  Copyright 2003        EpicGames
+  Copyright 1992-1994   Jutta Degener, Carsten Bormann
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  - Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+  - Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+  - Neither the name of the Xiph.org Foundation nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR
+  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+  PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+  PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+AMR-NB and AMR-WB decoders (src/decoder/amr/): ported from opencore-amr 0.1.6
+(https://sourceforge.net/projects/opencore-amr/), the Android OpenCORE
+implementation of the 3GPP AMR codecs, distributed under the Apache License,
+Version 2.0 (full text in licenses/Apache-2.0.txt):
+
+  Copyright (C) 1998-2009 PacketVideo
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+  express or implied.
+  See the License for the specific language governing permissions
+  and limitations under the License.
+
+  Portions of this code are derived from the following 3GPP standard:
+
+      3GPP TS 26.073
+      ANSI-C code for the Adaptive Multi-Rate (AMR) speech codec
+      Available from http://www.3gpp.org
+
+  (C) 2004, 3GPP Organizational Partners (ARIB, ATIS, CCSA, ETSI, TTA, TTC)
+  Permission to distribute, modify and use this file under the standard license
+  terms listed above has been obtained from the copyright holder.
+
+  Portions of this code are derived from the following 3GPP standard:
+
+      3GPP TS 26.173
+      ANSI-C code for the Adaptive Multi-Rate - Wideband (AMR-WB) speech codec
+      Available from http://www.3gpp.org
+
+  (C) 2007, 3GPP Organizational Partners (ARIB, ATIS, CCSA, ETSI, TTA, TTC)
+  Permission to distribute, modify and use this file under the standard license
+  terms listed above has been obtained from the copyright holder.
+
+  The Rust port modifies the original code: same arithmetic and results,
+  rewritten structure.

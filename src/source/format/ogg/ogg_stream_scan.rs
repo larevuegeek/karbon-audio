@@ -1,0 +1,99 @@
+//! Repérage des flux logiques d'un fichier Ogg : pages BOS initiales et dernière position
+//! granulaire d'un flux (durée totale), lue depuis la fin du fichier.
+
+use super::ogg_page::{OGG_NO_GRANULE, OGG_PAGE_MAX_LEN, first_packet_len};
+use super::ogg_reader::OggReader;
+use crate::decoder::{invalid_data, unsupported};
+use std::io;
+
+/// Au-delà, les pages BOS supplémentaires sont ignorées.
+const MAX_STREAMS: usize = 256;
+/// Fenêtre de la recherche arrière : contient toujours au moins une page entière.
+const END_WINDOW: u64 = 2 * OGG_PAGE_MAX_LEN as u64;
+/// Recherche arrière bornée : au-delà (long maillon chaîné d'un autre flux), durée inconnue.
+const END_SCAN_LIMIT: u64 = 16 << 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OggBosPage {
+    pub serial: u32,
+    pub sequence: u32,
+    /// Premier paquet, s'il se termine dans la page.
+    pub packet: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OggStreamStart {
+    pub streams: Vec<OggBosPage>,
+    /// Première page qui n'est pas une page BOS.
+    pub data_offset: u64,
+}
+
+/// Lit les pages BOS du début du fichier.
+pub(crate) fn read_ogg_stream_start(reader: &mut OggReader) -> io::Result<OggStreamStart> {
+    reader.reposition(0)?;
+    let mut streams = Vec::new();
+    loop {
+        let Some(page) = reader.next_page()? else {
+            if streams.is_empty() {
+                return Err(invalid_data("Aucune page Ogg valide"));
+            }
+            return Ok(OggStreamStart {
+                streams,
+                data_offset: reader.file_len(),
+            });
+        };
+        let header = page.header;
+        if !header.first {
+            if streams.is_empty() {
+                return Err(unsupported("Première page Ogg sans début de flux"));
+            }
+            return Ok(OggStreamStart {
+                streams,
+                data_offset: page.offset,
+            });
+        }
+        if streams.len() >= MAX_STREAMS
+            || streams
+                .iter()
+                .any(|stream: &OggBosPage| stream.serial == header.serial)
+        {
+            continue;
+        }
+        let bytes = reader.page_bytes();
+        let packet = first_packet_len(header.lacing(bytes)).map(|len| header.body(bytes)[..len].to_vec());
+        streams.push(OggBosPage {
+            serial: header.serial,
+            sequence: header.sequence,
+            packet,
+        });
+    }
+}
+
+/// Dernière position granulaire valide du flux `serial`, cherchée depuis la fin sans
+/// descendre sous `floor`.
+pub(crate) fn read_ogg_last_granule(
+    reader: &mut OggReader,
+    serial: u32,
+    floor: u64,
+) -> io::Result<Option<u64>> {
+    let mut end = reader.file_len();
+    let limit = end.saturating_sub(END_SCAN_LIMIT).max(floor);
+    while end > limit {
+        let start = end.saturating_sub(END_WINDOW).max(limit);
+        reader.reposition(start)?;
+        let mut found = None;
+        while let Some(page) = reader.next_page()? {
+            if page.offset >= end {
+                break;
+            }
+            if page.header.serial == serial && page.header.granule != OGG_NO_GRANULE {
+                found = Some(page.header.granule);
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+        end = start;
+    }
+    Ok(None)
+}
