@@ -26,7 +26,7 @@ cargo run --release --example integration -- D:\Musique --play   # joue les 3 pr
 Avec `serde`, ces types se sérialisent et se désérialisent :
 
 - l'état du lecteur (`PlayerStatus`) et ses événements (`PlayerEvent`), en sérialisation seulement ;
-- la file (`QueueSnapshot`) et les réglages (`PlayerOptions`) ;
+- la file (`QueueSnapshot`) et les réglages (`PlayerOptions`), dont ceux de l'égaliseur (`EqualizerSettings`, `EqBand`, `EqPreset`), que les champs absents prennent par défaut ;
 - les tags (`Tags`, `TagKey`, `Picture`), les métadonnées (`AudioMetadata`) et les fiches de bibliothèque (`LibraryTrack`) ;
 - les formats (`AudioSpec`, `HardwareFormat`, `AudioFileFormat`, `AudioCodec`) et les pistes (`TrackId`).
 
@@ -103,6 +103,8 @@ En mode `StreamFormat::Auto` (défaut), le fichier est envoyé **tel quel** quan
 **Reprise en cours de piste.** `start_seconds` fait partir le flux transcodé de cette position ; la durée annoncée dans l'en-tête FLAC est alors celle qui reste.
 
 **Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD. `Flac` et `Wav` transcodent toujours.
+
+**Égaliseur.** `equalizer: Some(réglages)` égalise le flux (voir plus bas) ; des réglages actifs imposent le transcodage en `Auto`. Ici, un DSD est converti en PCM avant d'être égalisé, puisqu'il est de toute façon transcodé.
 
 **Contenu du transcodage.** Un DSD sort en FLAC 88,2 kHz 24 bits. Sans changement de fréquence ni de profondeur, les échantillons entiers passent intacts : le transcodage est bit-perfect.
 
@@ -208,6 +210,40 @@ Un abonné qui ne lit plus garde au plus 1 024 événements ; au-delà, les plus
 - Quand il est actif, le traitement passe en flottant à une fréquence commune, et la lecture n'est plus bit-perfect.
 - `set_crossfade` le change en cours de lecture.
 
+### Égaliseur paramétrique
+
+```rust
+use karbon_audio::prelude::*;
+
+// Bandes au choix, préampli automatique (jamais d'écrêtage dû à l'égaliseur).
+let settings = EqualizerSettings::new(vec![
+    EqBand::low_shelf(105.0, 4.0, 0.7),
+    EqBand::peak(2_900.0, -3.0, 1.9),
+    EqBand::peak(6_000.0, 2.0, 3.0).on_channels(&[1]),   // canal droit seul
+]);
+player.set_equalizer(Some(settings.clone()))?;            // entendu aussitôt
+player.set_equalizer(Some(EqualizerSettings::preset(EqPreset::Rock)))?;
+player.set_equalizer(None)?;                              // retour au bit-perfect
+
+// Correction de casque AutoEQ ou réglage Equalizer APO.
+let import = parse_equalizer_apo(&std::fs::read_to_string("ParametricEQ.txt")?);
+for (line, text, reason) in &import.ignored { /* à signaler à l'utilisateur */ }
+player.set_equalizer(Some(import.settings))?;
+
+// Courbe à tracer dans l'interface.
+let curve = Equalizer::new(&settings, 48_000, 2);
+let points: Vec<f64> = frequencies.iter().map(|&f| curve.response_db(f, 0)).collect();
+```
+
+- **Où il agit.** Dans le thread de sortie, avant le volume : un réglage s'entend tout de suite malgré les 10 s de tampon, et s'applique aussi au mélange d'un fondu enchaîné.
+- **Sans clic.** Un nouveau réglage fait jouer l'ancienne et la nouvelle chaîne ensemble pendant 20 ms, en fondu de l'une vers l'autre : un curseur déplacé en continu reste propre.
+- **Filtres.** Biquads du « Audio EQ Cookbook » (R. Bristow-Johnson) calculés en double précision, stables même à 384 kHz : `Peak`, `LowShelf`, `HighShelf`, `LowPass`, `HighPass`, `BandPass`, `Notch`, `AllPass`, et `Gain` (gain plat, pour un canal seul). Chaque bande a une fréquence, un gain en dB, un Q, des canaux visés (vide : tous) et un interrupteur `enabled`.
+- **Préampli automatique** (`auto_preamp`, actif par défaut) : le maximum de la courbe, tous canaux, est mesuré, et ce qui dépasse 0 dB (préampli manuel compris) est retiré, du même gain sur tous les canaux pour garder la balance. Un fichier AutoEQ arrive avec son propre préampli : l'import désactive l'automatique.
+- **Préréglages.** `EqualizerSettings::graphic([f32; 10])` construit un égaliseur graphique 10 bandes (31 Hz à 16 kHz, une octave chacune) ; `EqPreset` en donne treize (`flat`, `bass_boost`, `rock`, `vocal`, `loudness`…), avec un identifiant stable (`name()`, `FromStr`).
+- **Equalizer APO / AutoEQ.** `parse_equalizer_apo` lit `Preamp`, `Channel` et les filtres `PK`, `LSC`/`HSC` (avec Q ou pente), `LP`, `HP`, `BP`, `NO`, `AP`, en Q ou en largeur `BW Oct`. Les lignes non prises en charge (IIR, `LS 6dB`, `Delay`, `Convolution`…) sont rendues à part avec leur numéro. `to_equalizer_apo` écrit le format inverse.
+- **Bit-perfect.** Des réglages neutres (aucune bande active, tous les gains à 0) ne touchent pas au signal. Le DSD n'est jamais égalisé : DoP et DSD natif restent intacts, et `status().equalizer_active` vaut alors `false`.
+- **État.** `status().equalizer` rend les réglages en cours, `status().equalizer_active` dit s'ils agissent sur ce qu'on entend. Les réglages sont vérifiés à l'envoi (fréquences et Q positifs, gains de ±40 dB au plus) ; un réglage invalide renvoie `InvalidInput`.
+
 ## Récapitulatif des valeurs par défaut
 
 | Réglage | Défaut |
@@ -220,3 +256,4 @@ Un abonné qui ne lit plus garde au plus 1 024 événements ; au-delà, les plus
 | `crossfade` | désactivé ; 5 s, sauf même album, quand on l'active |
 | `anti_pop` | activé |
 | `dop_preroll_ms` | 100 ms |
+| `equalizer` | désactivé ; préampli automatique quand on l'active |

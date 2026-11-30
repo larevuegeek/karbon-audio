@@ -1,6 +1,8 @@
-//! Réglages du lecteur : tampon, préchargement, rééchantillonnage, ReplayGain, volume.
+//! Réglages du lecteur : tampon, préchargement, rééchantillonnage, ReplayGain, volume,
+//! égaliseur.
 //! Par défaut, la chaîne est neutre : les échantillons arrivent intacts à la sortie.
 
+use crate::dsp::EqualizerSettings;
 use crate::output::OutputOptions;
 use crate::resampler::ResamplerQuality;
 
@@ -78,6 +80,9 @@ pub struct PlayerOptions {
     pub anti_pop: bool,
     /// Silence DoP d'amorce, le temps que le DAC reconnaisse le DSD.
     pub dop_preroll_ms: u32,
+    /// Égaliseur paramétrique (`None` : désactivé). Appliqué en sortie, entendu aussitôt ;
+    /// jamais sur le DSD (bit-perfect gardé) ; neutre, il laisse les échantillons intacts.
+    pub equalizer: Option<EqualizerSettings>,
 }
 
 impl Default for PlayerOptions {
@@ -93,6 +98,7 @@ impl Default for PlayerOptions {
             crossfade: None,
             anti_pop: true,
             dop_preroll_ms: 100,
+            equalizer: None,
         }
     }
 }

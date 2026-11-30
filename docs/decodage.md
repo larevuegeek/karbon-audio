@@ -110,7 +110,7 @@ Le DSD est rendu brut. DSF range les canaux par blocs de 4096 octets et met le p
 ```text
 thread de décodage (producteur)                        thread de sortie (consommateur)
 file → pré-ouverture → décodeur → DSD→PCM,      ┌──────────────────────┐
-rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verrou │─► volume → carte son
+rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verrou │─► égaliseur → volume → carte son
                          ◄── blocs rendus ───────└──────────────────────┘   horloge, événements
 ```
 
@@ -121,8 +121,9 @@ rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verr
 - **Rééchantillonnage** : trois qualités (`ResamplerQuality`). Rapide : 64 coefficients, ≈ 100 dB de rapport signal / erreur, repliement à −103 dB. Haute (défaut du lecteur) : 160 coefficients, ≈ 137 dB, repliement à −135 dB. Très haute : 320 coefficients en double précision, ≈ 149 dB (limite des `f32` d'entrée et de sortie), repliement à −153 dB. Fréquence de sortie fixe possible (`output_rate`).
 - **ReplayGain** (désactivé par défaut) : piste, album, ou « intelligent » (album si la piste précédente vient du même album), préampli, gain par défaut pour les fichiers sans ReplayGain, anti-écrêtage d'après la crête annoncée. Appliqué au décodage ; un changement de réglage reprend la piste là où on l'entend.
 - **Volume logiciel** : appliqué par la sortie, au moment de l'écriture, pour être entendu aussitôt ; rampe de 10 ms (pas de clic).
-- **Bit-perfect préservé** : volume à 1, sans ReplayGain ni rééchantillonnage, les entiers d'un FLAC passent intacts jusqu'à la carte. Sinon le traitement se fait en flottant et la sortie applique un **dither TPDF** (±1 LSB) en revenant aux entiers de 24 bits ou moins.
-- **DSD** : jamais modifié (ni volume ni ReplayGain sur un flux DoP ou natif) ; converti en PCM seulement si la sortie le refuse ou si une fréquence fixe est imposée.
+- **Égaliseur paramétrique** (désactivé par défaut ; `src/dsp/`) : biquads du « Audio EQ Cookbook » en double précision, bandes par canal, préampli automatique anti-écrêtage, préréglages graphiques 10 bandes, import et export Equalizer APO / AutoEQ. Appliqué par la sortie avant le volume ; un changement de réglage passe par un fondu de 20 ms entre l'ancienne et la nouvelle chaîne. Détails : [intégrer Karbon Audio](integration.md#égaliseur-paramétrique).
+- **Bit-perfect préservé** : volume à 1, sans ReplayGain, rééchantillonnage ni égaliseur actif, les entiers d'un FLAC passent intacts jusqu'à la carte. Sinon le traitement se fait en flottant et la sortie applique un **dither TPDF** (±1 LSB) en revenant aux entiers de 24 bits ou moins.
+- **DSD** : jamais modifié (ni volume, ni ReplayGain, ni égaliseur sur un flux DoP ou natif) ; converti en PCM seulement si la sortie le refuse ou si une fréquence fixe est imposée.
 - **Anti-claquement** (`anti_pop`, actif par défaut). Une pause, un déplacement ou un arrêt ne coupent pas le son net : la sortie passe par un état de mise au repos.
   - En PCM, c'est un fondu de 5 ms, avec une rampe évaluée au milieu de chaque trame : aucun échantillon n'est perdu, la reprise repart d'un fondu d'entrée.
   - En DoP, le flux n'est jamais interrompu. Une amorce de silence DSD (`dop_preroll_ms`, 100 ms) précède la musique, le temps que le DAC verrouille le mode DSD, et la pause écrit du silence DSD (`0x69`) avec des marqueurs DoP continus.
@@ -149,13 +150,18 @@ Tests (`audio_player_tests.rs`, sortie simulée qui garde les échantillons et, 
 - SACD : deux pistes d'une image enchaînées dans l'ordre demandé ;
 - DSD refusé : converti en PCM ;
 - préchargement : la piste reste lisible même si le fichier disparaît du disque ;
-- événements : reçus par un abonné asynchrone.
+- événements : reçus par un abonné asynchrone ;
+- égaliseur : même calcul que l'égaliseur seul, réglages neutres au bit près, DoP intact ;
+- égaliseur changé en cours de lecture : entendu aussitôt, sans saut (le test échoue si l'on retire le fondu de 20 ms), retour au bit-perfect.
+
+Tests de `src/dsp/` : forme de chaque filtre, réponse mesurée sur des sinusoïdes égale à la courbe calculée (à 0,02 dB, jusqu'à 384 kHz), préampli automatique sur les treize préréglages, bandes par canal, import Equalizer APO (chaque forme de filtre, `Channel`, lignes ignorées) et export relu à l'identique.
 
 ```powershell
 cargo run --release -- --list-devices
 cargo run --release -- --play "S:\Musique HD\...\piste.flac" --device 4 --exclusive --seek 60
 cargo run --release -- --play a.flac --then b.flac --buffer 10 --preload-mb 512 --volume 0.8 `
     --replaygain smart --preamp 0 --resample veryhigh --rate 96000
+cargo run --release -- --play a.flac --eq rock                 # ou --eq ParametricEQ.txt (AutoEQ)
 ```
 
 Essais sur la machine de développement (horloge matérielle à 1,0000 ± 0,0004 du temps réel dans tous les cas) :

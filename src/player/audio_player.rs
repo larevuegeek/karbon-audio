@@ -3,7 +3,7 @@
 //! ```text
 //! décodage (file, pré-ouverture, ReplayGain, rééchantillonnage, fondu enchaîné)
 //!     → tampon sans verrou de plusieurs secondes →
-//! sortie (volume, anti-pop, carte son, horloge, événements)
+//! sortie (égaliseur, volume, anti-pop, carte son, horloge, événements)
 //! ```
 //!
 //! [`AudioPlayer`] est `Clone + Send + Sync` : une copie par route d'un serveur web, sans
@@ -21,6 +21,7 @@ use super::player_options::{CrossfadeSettings, PlayerOptions, ReplayGainSettings
 use super::sample_chunk::SampleChunk;
 use super::spsc_queue::spsc_queue;
 use crate::decoder::AudioSpec;
+use crate::dsp::EqualizerSettings;
 use crate::output::{HardwareFormat, OutputOptions};
 use std::io;
 use std::path::PathBuf;
@@ -45,6 +46,7 @@ pub(super) enum PlayerCommand {
     SetVolume(f32),
     SetReplayGain(ReplayGainSettings),
     SetCrossfade(Option<CrossfadeSettings>),
+    SetEqualizer(Option<EqualizerSettings>),
     Shutdown,
 }
 
@@ -83,6 +85,10 @@ pub struct PlayerStatus {
     pub buffered_seconds: f64,
     /// Volume logiciel, de 0 à 1.
     pub volume: f32,
+    /// Réglages de l'égaliseur (`None` : désactivé).
+    pub equalizer: Option<EqualizerSettings>,
+    /// L'égaliseur agit sur ce qu'on entend (faux en DSD ou avec des réglages neutres).
+    pub equalizer_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -139,9 +145,12 @@ impl AudioPlayer {
     }
 
     pub(super) fn with_opener(options: PlayerOptions, opener: OutputOpener) -> io::Result<Self> {
+        if let Some(settings) = &options.equalizer {
+            settings.validate()?;
+        }
         let (command_sender, command_receiver) = mpsc::channel();
         let (decode_sender, decode_receiver) = mpsc::channel();
-        let status = Arc::new(Mutex::new(PlayerStatus { volume: options.volume.clamp(0.0, 1.0), ..PlayerStatus::default() }));
+        let status = Arc::new(Mutex::new(PlayerStatus { volume: options.volume.clamp(0.0, 1.0), equalizer: options.equalizer.clone(), ..PlayerStatus::default() }));
         let queue: SharedQueue = Arc::new(Mutex::new(QueueModel::default()));
         let events = Arc::new(EventHub::default());
         let default_events = Mutex::new(events.subscribe());
@@ -351,6 +360,15 @@ impl AudioPlayer {
     /// Fondu enchaîné (`None` : enchaînement sans blanc), pour les transitions à venir.
     pub fn set_crossfade(&self, settings: Option<CrossfadeSettings>) -> io::Result<()> {
         self.send(PlayerCommand::SetCrossfade(settings))
+    }
+
+    /// Égaliseur paramétrique (`None` : désactivé), entendu aussitôt : fondu de 20 ms entre
+    /// l'ancien et le nouveau réglage. Ignoré sur le DSD.
+    pub fn set_equalizer(&self, settings: Option<EqualizerSettings>) -> io::Result<()> {
+        if let Some(settings) = &settings {
+            settings.validate()?;
+        }
+        self.send(PlayerCommand::SetEqualizer(settings))
     }
 
     // ----- État et événements -----

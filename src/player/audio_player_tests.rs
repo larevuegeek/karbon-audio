@@ -604,3 +604,114 @@ fn events_reach_async_subscribers() {
     };
     assert!(matches!(event, Some(PlayerEvent::TrackStarted { .. })), "{event:?}");
 }
+
+/// WAV 16 bits stéréo à 44,1 kHz : sinusoïde de `frequency` Hz, demi-échelle.
+fn sine_wav(directory: &Path, name: &str, frames: usize, frequency: f64) -> PathBuf {
+    let mut data = Vec::new();
+    for index in 0..frames {
+        let value = (16_384.0 * (2.0 * std::f64::consts::PI * frequency * index as f64 / 44_100.0).sin()).round() as i16;
+        for _ in 0..2 {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mut file = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data".to_vec();
+    file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    file.extend(data);
+    let size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    let path = directory.join(name);
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+#[test]
+fn equalizer_filters_the_output_and_neutral_stays_bit_exact() {
+    use crate::dsp::{EqBand, EqPreset, Equalizer, EqualizerSettings};
+    let directory = TempDir::new("equalizer");
+    let path = wav(&directory.0, "a.wav", 20_000, 5);
+    let reference = decoded(&path);
+
+    let settings = EqualizerSettings::new(vec![EqBand::peak(2_000.0, 5.0, 1.0), EqBand::high_pass(40.0, 0.707).on_channels(&[1])]);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(PlayerOptions { equalizer: Some(settings.clone()), ..options() }, opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
+    let status = player.status();
+    assert_eq!(status.equalizer.as_ref(), Some(&settings));
+    assert!(status.equalizer_active);
+    // Même calcul que l'égaliseur seul : le découpage en blocs ne change rien.
+    let mut equalizer = Equalizer::new(&settings, 44_100, 2);
+    let recorded_samples = recorded.lock().unwrap().samples.clone();
+    for (channel, plane) in recorded_samples.iter().enumerate() {
+        let mut expected: Vec<f32> = reference[channel].iter().map(|&sample| (sample * 32_768.0) as f32 * (1.0 / 32_768.0)).collect();
+        equalizer.process(channel, &mut expected);
+        let expected: Vec<f64> = expected.into_iter().map(f64::from).collect();
+        assert_eq!(*plane, expected, "canal {channel}");
+    }
+
+    // Réglages neutres : rien ne change, bit-perfect.
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(PlayerOptions { equalizer: Some(EqualizerSettings::preset(EqPreset::Flat)), ..options() }, opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
+    assert!(!player.status().equalizer_active);
+    assert_eq!(recorded.lock().unwrap().samples, reference);
+
+    // Réglages invalides : refusés tout de suite.
+    let invalid = EqualizerSettings::new(vec![EqBand::peak(1_000.0, 3.0, -1.0)]);
+    assert_eq!(player.set_equalizer(Some(invalid.clone())).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let (opener, _) = mock(None, true);
+    assert!(AudioPlayer::with_opener(PlayerOptions { equalizer: Some(invalid), ..options() }, opener).is_err());
+}
+
+#[test]
+fn equalizer_changes_are_heard_at_once_without_clicks() {
+    use crate::dsp::{EqBand, EqualizerSettings};
+    let directory = TempDir::new("equalizer-live");
+    let path = sine_wav(&directory.0, "sine.wav", 44_100 * 4, 1_000.0);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    // 4 s jouées en 200 ms (sortie 20 fois plus rapide) : coupure de 12 dB à 1 kHz puis retour.
+    std::thread::sleep(Duration::from_millis(40));
+    player.set_equalizer(Some(EqualizerSettings::new(vec![EqBand::peak(1_000.0, -12.0, 1.0)]))).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    player.set_equalizer(None).unwrap();
+    until_finished(&events);
+    assert!(!player.status().equalizer_active);
+
+    let recorded = recorded.lock().unwrap();
+    let samples = &recorded.samples[0];
+    assert_eq!(samples.len(), 44_100 * 4, "aucune trame perdue");
+    // Sans fondu, le changement de filtre ferait un saut ; la pente d'une sinusoïde de
+    // 1 kHz à demi-échelle est au plus 0,5 × 2π × 1000 / 44 100 ≈ 0,071 par trame.
+    let steepest = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f64::max);
+    assert!(steepest < 0.08, "saut de {steepest}");
+    // Niveau par fenêtres de 10 ms : la coupure a été entendue (≈ 0,25 × 0,5), puis le signal
+    // est revenu intact.
+    let levels: Vec<f64> = samples.chunks(441).map(|window| window.iter().fold(0.0, |peak: f64, &sample| peak.max(sample.abs()))).collect();
+    assert!(levels.iter().any(|&level| (level - 0.125).abs() < 0.01), "coupure jamais entendue : {levels:?}");
+    let original = decoded(&path);
+    let tail = samples.len() - 4_410;
+    assert_eq!(samples[tail..], original[0][tail..], "après le retour à None : bit-perfect");
+}
+
+#[test]
+fn equalizer_leaves_dop_untouched() {
+    use crate::dsp::{EqPreset, EqualizerSettings};
+    let directory = TempDir::new("equalizer-dop");
+    let path = dsf(&directory.0, "a.dsf", 4, 0x0F);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(PlayerOptions { equalizer: Some(EqualizerSettings::preset(EqPreset::Rock)), ..options() }, opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
+    assert!(!player.status().equalizer_active, "DSD : égaliseur contourné");
+    let recorded = recorded.lock().unwrap();
+    let music: Vec<u8> = recorded.dop.chunks(8).flat_map(|frame| [frame[2], frame[1]]).filter(|&byte| byte != 0x69).collect();
+    assert_eq!(music, vec![0x0Fu8.reverse_bits(); 4 * 4096]);
+}

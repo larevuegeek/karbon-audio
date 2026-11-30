@@ -1,14 +1,16 @@
 //! Flux d'une piste pour une réponse HTTP : le fichier tel quel quand le client sait le
 //! lire, transcodé en FLAC (ou WAVE) sinon. Le flux est un `Read + Send` avec son type
 //! MIME et, pour un fichier servi tel quel, sa taille (requêtes `Range` possibles).
+//! L'égaliseur peut être appliqué au flux transcodé (le DSD est alors converti en PCM avant).
 
 use crate::analyser::read_audio_analysis_from;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_track};
+use crate::dsp::{EqualizedDecoder, EqualizerSettings};
 use crate::library::TrackRef;
 use crate::source::codec::AudioCodec;
 use crate::source::format::{AudioFileFormat, AudioFormatResult};
 use crate::source::mime_type;
-use crate::transcoder::{TranscodeContainer, TranscodeOptions, Transcoder};
+use crate::transcoder::{DsdPcmDecoder, TranscodeContainer, TranscodeOptions, Transcoder};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -26,7 +28,7 @@ pub enum StreamFormat {
     Wav,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StreamOptions {
     pub format: StreamFormat,
@@ -39,6 +41,8 @@ pub struct StreamOptions {
     /// quel commence toujours au début (le client utilise alors `Range`), donc en `Auto`,
     /// un départ non nul impose le transcodage.
     pub start_seconds: f64,
+    /// Égaliseur appliqué au flux ; actif (non neutre), il impose le transcodage en `Auto`.
+    pub equalizer: Option<EqualizerSettings>,
 }
 
 enum Body {
@@ -109,6 +113,10 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
     if options.format == StreamFormat::Original && track != TrackId::WHOLE {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Piste d'image SACD : seul un flux transcodé peut la servir"));
     }
+    let equalizer = options.equalizer.as_ref().filter(|settings| !settings.is_neutral());
+    if let Some(settings) = equalizer {
+        settings.validate()?;
+    }
     let analysis = read_audio_analysis_from(&mut file)?;
     let format = match analysis.format {
         AudioFormatResult::Detected(format) | AudioFormatResult::Candidate(format) => format,
@@ -123,6 +131,7 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         StreamFormat::Original => true,
         StreamFormat::Auto => {
             track == TrackId::WHOLE
+                && equalizer.is_none()
                 && options.start_seconds <= 0.0
                 && browser_playable(format, analysis.codec, spec)
                 && options.max_sample_rate.is_none_or(|max| spec.sample_rate <= max)
@@ -146,9 +155,18 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         let start = decoder.seek(frame)?;
         decoder = Box::new(StartedAt { inner: decoder, start });
     }
+    let mut rate = target_rate(spec, options.max_sample_rate);
+    if let Some(settings) = equalizer {
+        if spec.format == SampleFormat::Dsd {
+            // Le DSD est converti ici plutôt que dans le transcodeur : l'égaliseur agit sur du PCM.
+            decoder = Box::new(DsdPcmDecoder::new(decoder, rate.unwrap_or(88_200))?);
+            rate = None;
+        }
+        decoder = Box::new(EqualizedDecoder::new(decoder, settings)?);
+    }
     let container = if options.format == StreamFormat::Wav { TranscodeContainer::Wav } else { TranscodeContainer::Flac };
     let mut transcode = TranscodeOptions::new(container);
-    transcode.sample_rate = target_rate(spec, options.max_sample_rate);
+    transcode.sample_rate = rate;
     let source_bits = match spec.format {
         SampleFormat::Int { bits } => bits,
         _ => 24,
@@ -156,6 +174,7 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
     // Les navigateurs ne lisent pas le FLAC 32 bits : 24 au plus.
     transcode.bits = Some(source_bits.min(24).min(options.max_bits.unwrap_or(24)).max(8));
     let remaining = decoder.total_frames();
+    let remaining_rate = decoder.spec().sample_rate;
     let transcoder = Transcoder::new(decoder, transcode)?;
     let output = AudioSpec { sample_rate: transcoder.sample_rate(), channels: spec.channels, format: SampleFormat::Int { bits: transcoder.bits() } };
     Ok(AudioStream {
@@ -163,7 +182,7 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         mime_type: container.mime_type(),
         content_length: None,
         spec: output,
-        duration_seconds: duration(remaining, spec.sample_rate),
+        duration_seconds: duration(remaining, remaining_rate),
     })
 }
 

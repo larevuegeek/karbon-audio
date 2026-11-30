@@ -4,13 +4,14 @@
 //! - [`decoder`] : décodeurs (`open_audio_decoder`), API « pull » par blocs planaires ;
 //! - [`tags`] et [`metadata`] : lecture et écriture des tags, propriétés audio ;
 //! - [`library`] : fiches de bibliothèque et scan parallèle d'un dossier ;
+//! - [`dsp`] : égaliseur paramétrique (préréglages, format Equalizer APO / AutoEQ) ;
 //! - [`transcoder`], [`encoder`], [`resampler`] : transcodage en flux vers FLAC ou WAVE ;
 //! - [`streaming`] : flux HTTP d'une piste, tel quel ou transcodé selon le client ;
 //! - [`output`] et [`player`] : sortie carte son bit-perfect (WASAPI, ALSA, CoreAudio, DoP).
 //!
 //! Fonctionnalités Cargo (toutes actives par défaut) :
 //!
-//! - toujours présents : [`source`], [`analyser`], [`decoder`], [`tags`], [`metadata`], [`library`] ;
+//! - toujours présents : [`source`], [`analyser`], [`decoder`], [`tags`], [`metadata`], [`library`], [`dsp`] ;
 //! - `transcode` : [`transcoder`], [`encoder`], [`resampler`], [`streaming`] ;
 //! - `output` : [`output`] (sortie carte son, seule dépendance externe : `windows-sys` sous Windows) ;
 //! - `player` : [`player`] (active `output` et `transcode`).
@@ -24,6 +25,7 @@
 
 pub mod analyser;
 pub mod decoder;
+pub mod dsp;
 pub mod library;
 pub mod metadata;
 pub mod prelude;

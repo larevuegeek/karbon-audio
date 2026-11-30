@@ -6,8 +6,10 @@
 //! - Ouverture de la sortie à chaque nouveau format joué. En exclusif, une fréquence refusée
 //!   est essayée parmi les fréquences voisines ; la piste est alors reprise rééchantillonnée
 //!   vers celle que la carte accepte. Un DSD refusé en natif comme en DoP est repris en PCM.
-//! - Gain : volume logiciel (rampe de 10 ms) et fondus anti-pop (5 ms) appliqués ici, pour
-//!   être entendus aussitôt malgré le tampon. À volume 1 sans fondu, les blocs passent intacts.
+//! - Égaliseur puis gain : égaliseur paramétrique (fondu de 20 ms entre deux réglages),
+//!   volume logiciel (rampe de 10 ms) et fondus anti-pop (5 ms) appliqués ici, pour être
+//!   entendus aussitôt malgré le tampon. À volume 1, sans fondu ni égaliseur actif, les
+//!   blocs passent intacts.
 //! - Anti-pop : pause, déplacement, saut et arrêt attendent qu'un fondu (PCM) ou du silence
 //!   (DoP) ait été joué avant de vider la carte ; en pause, la carte reçoit du silence
 //!   (0x69 en DoP : le DAC garde le DSD) ; au démarrage d'un flux DoP, un silence d'amorce
@@ -15,6 +17,7 @@
 
 use super::audio_player::{PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus};
 use super::decode_thread::{DecodeCommand, RingState};
+use super::equalizer_stage::EqualizerStage;
 use super::play_queue::{QueueItemId, SharedQueue, lock};
 use super::player_events::EventHub;
 use super::player_options::PlayerOptions;
@@ -164,6 +167,9 @@ pub(super) struct OutputThread {
     ramp: Option<Ramp>,
     scratch: Vec<Vec<f32>>,
     silence: Option<(AudioSpec, ChunkData, usize)>,
+    equalizer: EqualizerStage,
+    /// Dernier `equalizer_active` publié.
+    equalizer_heard: bool,
 }
 
 impl OutputThread {
@@ -181,6 +187,7 @@ impl OutputThread {
         opener: OutputOpener,
     ) -> Self {
         let volume = options.volume.clamp(0.0, 1.0);
+        let equalizer = EqualizerStage::new(options.equalizer.clone());
         Self {
             commands,
             decode,
@@ -213,6 +220,8 @@ impl OutputThread {
             ramp: None,
             scratch: Vec::new(),
             silence: None,
+            equalizer,
+            equalizer_heard: false,
         }
     }
 
@@ -329,6 +338,16 @@ impl OutputThread {
                 self.options.crossfade = settings;
                 self.send(DecodeCommand::SetCrossfade(settings));
             }
+            PlayerCommand::SetEqualizer(settings) => {
+                self.equalizer.set(settings.clone());
+                self.options.equalizer = settings.clone();
+                let active = self.equalizer.is_active(self.output_spec);
+                self.equalizer_heard = active;
+                self.publish(|status| {
+                    status.equalizer = settings;
+                    status.equalizer_active = active;
+                });
+            }
             PlayerCommand::Shutdown => {}
         }
         Ok(())
@@ -395,6 +414,8 @@ impl OutputThread {
                 if let Some(output) = self.output.as_mut() {
                     output.flush()?;
                 }
+                // Signal discontinu : la mémoire des filtres ne vaut plus.
+                self.equalizer.reset();
                 self.timeline = Timeline::new(self.timeline.ratio.max(1));
                 self.need_preroll = true;
                 self.paused = false;
@@ -582,13 +603,20 @@ impl OutputThread {
     /// Écrit la suite du bloc courant : telle quelle, ou multipliée par le gain.
     fn write_audio(&mut self) -> io::Result<()> {
         let Some(chunk) = self.chunk.as_ref() else { return Ok(()) };
+        let played = chunk.track.as_ref().map(|track| track.spec);
+        let equalize = played.is_some_and(|spec| self.equalizer.prepare(spec));
+        let heard = self.equalizer.is_active(played);
+        if heard != self.equalizer_heard {
+            self.equalizer_heard = heard;
+            self.publish(|status| status.equalizer_active = heard);
+        }
         let Some(output) = self.output.as_mut() else { return Ok(()) };
         let remaining = chunk.frames.saturating_sub(self.offset);
         if remaining == 0 {
             return Ok(());
         }
         let dsd = matches!(chunk.data, ChunkData::Dsd(_));
-        if dsd || (self.ramp.is_none() && self.gain >= 1.0) {
+        if dsd || (self.ramp.is_none() && self.gain >= 1.0 && !equalize) {
             let Some(block) = chunk.block() else { return Ok(()) };
             let consumed = output.write(&block, self.offset)?;
             if consumed == 0 {
@@ -603,8 +631,9 @@ impl OutputThread {
             }
             return Ok(());
         }
-        // Gain : un morceau du bloc copié en flottants, écrit en entier ; il s'arrête à la fin
-        // d'une rampe (la suite peut repartir intacte, ou laisser place au silence).
+        // Égaliseur et gain : un morceau du bloc copié en flottants, écrit en entier ; il
+        // s'arrête à la fin d'une rampe (la suite peut repartir intacte, ou laisser place au
+        // silence).
         let Some(spec) = chunk.track.as_ref().map(|track| track.spec) else { return Ok(()) };
         if let Some(ramp) = self.ramp.as_mut()
             && ramp.total == 0
@@ -621,9 +650,19 @@ impl OutputThread {
         for (channel, target) in self.scratch.iter_mut().enumerate() {
             target.clear();
             match &chunk.data {
-                ChunkData::Int(planes) => target.extend(planes[channel][offset..offset + count].iter().enumerate().map(|(index, &sample)| sample as f32 * scale * gain_at(index))),
-                ChunkData::Float(planes) => target.extend(planes[channel][offset..offset + count].iter().enumerate().map(|(index, &sample)| sample * gain_at(index))),
+                ChunkData::Int(planes) => target.extend(planes[channel][offset..offset + count].iter().map(|&sample| sample as f32 * scale)),
+                ChunkData::Float(planes) => target.extend_from_slice(&planes[channel][offset..offset + count]),
                 ChunkData::Dsd(_) => {}
+            }
+        }
+        if equalize {
+            self.equalizer.process(&mut self.scratch, count);
+        }
+        if ramp.is_some() || gain != 1.0 {
+            for target in &mut self.scratch {
+                for (index, sample) in target.iter_mut().enumerate() {
+                    *sample *= gain_at(index);
+                }
             }
         }
         let block = AudioBlock { spec: AudioSpec { format: SampleFormat::Float, ..spec }, frames: count, planes: AudioPlanes::Float(&self.scratch) };
@@ -819,9 +858,11 @@ impl OutputThread {
         self.timeline = Timeline::default();
         self.gain = self.volume;
         self.ramp = None;
+        self.equalizer.reset();
+        self.equalizer_heard = false;
         lock(&self.queue).current = None;
         self.publish(|status| {
-            *status = PlayerStatus { last_error: status.last_error.take(), queued: status.queued, volume: status.volume, ..PlayerStatus::default() };
+            *status = PlayerStatus { last_error: status.last_error.take(), queued: status.queued, volume: status.volume, equalizer: status.equalizer.take(), ..PlayerStatus::default() };
         });
     }
 

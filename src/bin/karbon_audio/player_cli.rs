@@ -4,10 +4,11 @@
 //!         [--pause-at S] [--then <fichier>]…` (`--pause-at` : pause d'une seconde à S s de lecture)
 //!         [--buffer S] [--preload-mb N] [--volume 0..1] [--rate Hz]
 //!         [--resample fast|high|veryhigh] [--replaygain track|album|smart] [--preamp dB]
-//!         [--crossfade S] [--no-anti-pop]
+//!         [--crossfade S] [--no-anti-pop] [--eq <préréglage|fichier Equalizer APO>]
 //! Affiche le format matériel retenu, la position, et mesure le rythme de l'horloge du
 //! périphérique contre l'horloge murale (une dérive nette trahit un tampon mal alimenté).
 
+use karbon_audio::dsp::{EqPreset, EqualizerSettings, parse_equalizer_apo};
 use karbon_audio::output::{list_output_devices, output_backend_name};
 use karbon_audio::player::{AudioPlayer, CrossfadeSettings, PlaybackState, PlayerEvent, PlayerOptions, ReplayGainMode};
 use karbon_audio::resampler::ResamplerQuality;
@@ -84,6 +85,7 @@ fn parse(args: &[String]) -> io::Result<PlayArguments> {
                 parsed.options.crossfade = Some(CrossfadeSettings { duration_ms: (seconds * 1000.0) as u32, ..CrossfadeSettings::default() });
             }
             "--no-anti-pop" => parsed.options.anti_pop = false,
+            "--eq" => parsed.options.equalizer = Some(equalizer(&value("--eq")?)?),
             "--resample" => {
                 parsed.options.resampler_quality = match value("--resample")?.as_str() {
                     "fast" => ResamplerQuality::Fast,
@@ -107,6 +109,23 @@ fn parse(args: &[String]) -> io::Result<PlayArguments> {
         }
     }
     Ok(parsed)
+}
+
+/// `--eq` : un préréglage (`rock`, `bass_boost`…) ou un fichier Equalizer APO / AutoEQ.
+fn equalizer(value: &str) -> io::Result<EqualizerSettings> {
+    if let Ok(preset) = value.parse::<EqPreset>() {
+        return Ok(EqualizerSettings::preset(preset));
+    }
+    let text = std::fs::read_to_string(value).map_err(|error| {
+        let presets: Vec<&str> = EqPreset::ALL.iter().map(|preset| preset.name()).collect();
+        io::Error::new(error.kind(), format!("--eq {value} : ni préréglage ({}) ni fichier lisible ({error})", presets.join(", ")))
+    })?;
+    let import = parse_equalizer_apo(&text);
+    for (line, content, reason) in &import.ignored {
+        eprintln!("  égaliseur : ligne {line} ignorée ({reason}) : {content}");
+    }
+    println!("Égaliseur : {} bandes, préampli {} dB", import.settings.bands.len(), import.settings.preamp_db);
+    Ok(import.settings)
 }
 
 /// Échantillon (instant, trames jouées) pour mesurer le rythme de l'horloge matérielle.
@@ -143,6 +162,12 @@ fn play(args: &[String]) -> io::Result<()> {
                 PlayerEvent::TrackStarted { path, hardware, gapless, .. } => {
                     let how = if gapless { "enchaînée sans blanc" } else { "ouverte" };
                     println!("▶ {} ({how})\n  Format matériel : {hardware}", path.display());
+                    if arguments.options.equalizer.is_some() {
+                        // L'état est publié au premier bloc écrit.
+                        std::thread::sleep(Duration::from_millis(100));
+                        let active = player.status().equalizer_active;
+                        println!("  Égaliseur : {}", if active { "actif" } else { "contourné (DSD ou réglages neutres)" });
+                    }
                     rate = hardware.sample_rate;
                     // Périphérique rouvert : son horloge repart de zéro, la mesure aussi.
                     if !gapless {

@@ -2,6 +2,7 @@
 //! secondes, un thread de sortie le vide vers la carte son.
 mod audio_player;
 mod decode_thread;
+mod equalizer_stage;
 mod output_thread;
 mod play_queue;
 mod player_events;

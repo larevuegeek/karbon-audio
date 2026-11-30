@@ -150,3 +150,54 @@ fn sacd_tracks_are_transcoded() {
     assert_eq!(stream.mime_type(), "application/x-iso9660-image");
     let _ = open_audio_decoder(&path, DecoderOptions::default()).unwrap();
 }
+
+#[test]
+fn equalizer_forces_an_equalized_transcode() {
+    use crate::dsp::{EqBand, Equalizer, EqualizerSettings};
+    let directory = TempDir::new("eq");
+    let path = directory.0.join("a.wav");
+    let source = wav(&path, 48_000, 24, 9_600);
+
+    // Réglages neutres : fichier servi tel quel.
+    let neutral = StreamOptions { equalizer: Some(EqualizerSettings::default()), ..StreamOptions::default() };
+    assert!(!open_stream(&path, &neutral).unwrap().is_transcoded());
+
+    let settings = EqualizerSettings::new(vec![EqBand::peak(3_000.0, 4.0, 1.5), EqBand::low_shelf(100.0, -3.0, 0.7)]);
+    let options = StreamOptions { equalizer: Some(settings.clone()), ..StreamOptions::default() };
+    let stream = open_stream(&path, &options).unwrap();
+    assert!(stream.is_transcoded());
+    assert_eq!((stream.mime_type(), stream.spec().format), ("audio/flac", SampleFormat::Int { bits: 24 }));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!(spec.sample_rate, 48_000);
+    let mut equalizer = Equalizer::new(&settings, 48_000, 2);
+    for (channel, plane) in planes.iter().enumerate() {
+        let mut expected: Vec<f32> = source[channel].iter().map(|&sample| sample as f32 / 8_388_608.0).collect();
+        equalizer.process(channel, &mut expected);
+        assert_eq!(plane.len(), expected.len());
+        // Dither TPDF du passage en 24 bits : 2 LSB au plus.
+        for (index, (&sample, &wanted)) in plane.iter().zip(&expected).enumerate() {
+            let error = (f64::from(sample) - f64::from(wanted) * 8_388_608.0).abs();
+            assert!(error <= 2.0, "canal {channel}, trame {index} : écart de {error} LSB");
+        }
+    }
+
+    // Réglages invalides : refusés.
+    let invalid = StreamOptions { equalizer: Some(EqualizerSettings::new(vec![EqBand::peak(0.0, 3.0, 1.0)])), ..StreamOptions::default() };
+    assert_eq!(open_stream(&path, &invalid).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+}
+
+#[test]
+fn equalized_sacd_track_is_converted_first() {
+    use crate::decoder::dst::dst_test_encoder::dst_test_signal;
+    use crate::decoder::sacd::tests::{FRAME_BYTES, disc_image};
+    use crate::dsp::{EqPreset, EqualizerSettings};
+    let directory = TempDir::new("eq-sacd");
+    let path = directory.0.join("disque.iso");
+    std::fs::write(&path, disc_image(&[(&dst_test_signal(2, 6 * FRAME_BYTES, 2), false)])).unwrap();
+    let options = StreamOptions { equalizer: Some(EqualizerSettings::preset(EqPreset::Rock)), max_sample_rate: Some(48_000), ..StreamOptions::default() };
+    let stream = open_stream(TrackRef::new(&path, "stereo/1".parse().unwrap()), &options).unwrap();
+    assert_eq!((stream.spec().sample_rate, stream.duration_seconds()), (44_100, Some(3.0 / 75.0)));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!(spec.sample_rate, 44_100);
+    assert!((planes[0].len() as i64 - 1_764).abs() < 64, "{} trames", planes[0].len());
+}

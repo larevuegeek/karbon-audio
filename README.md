@@ -40,6 +40,7 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
   - DoP never stops: a 100 ms DSD-silence preroll lets the DAC lock, pause sends DSD silence with continuous markers, and consecutive DSD tracks share one stream;
   - PCM pause, seek and stop use 5 ms micro-fades;
   - optional equal-power crossfade (5 s, skipped within an album, PCM only).
+- **Parametric equalizer:** double-precision biquads (Audio EQ Cookbook) with peak, shelf, pass, notch and all-pass bands, per-channel bands, automatic anti-clipping preamp, 10-band graphic presets, and Equalizer APO / AutoEQ import and export. It is applied at the output, so changes are heard at once, with a 20 ms crossfade between settings. Neutral settings stay bit-perfect, and DSD is never equalized. HTTP streams can be equalized too.
 - **Integration:** `AudioPlayer` is a `Clone + Send + Sync` handle. Events come through subscriptions that can be read without waiting, with a timeout or with `.await`, under any async runtime. `serde` support is optional.
 - **Library:** a parallel, cancellable `LibraryScanner` skips unchanged files and yields one `LibraryTrack` per track, with the usual library-cache columns (title, artists, album, numbers, year, genre, duration, bitrate, format, MIME type, size, extra tags, cover). SACD images are expanded per track.
 - **HTTP streaming:** `open_stream` serves browser-friendly files as they are, with `Content-Length` and range support, and transcodes everything else (DSD, SACD, APE, WavPack, ALAC…) to FLAC on the fly. Rate and depth limits are optional.
@@ -47,7 +48,7 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
 
 ## Cargo features
 
-Probing, decoding, tags, metadata and the library scanner are always compiled. The rest is optional; everything except `serde` is enabled by default:
+Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`) are always compiled. The rest is optional; everything except `serde` is enabled by default:
 
 | Feature | Provides |
 |---|---|
@@ -135,6 +136,7 @@ let (mime, length) = (stream.mime_type(), stream.content_length());
 // Player: one shared handle, a queue with ids, events by subscription.
 let player = AudioPlayer::with_options(PlayerOptions::default())?;
 let ids = player.play_all(&album, 0)?;              // paths, &LibraryTrack or TrackRef
+player.set_equalizer(Some(EqualizerSettings::preset(EqPreset::Rock)))?;
 let mut events = player.subscribe();
 while let Some(event) = events.next().await {
     println!("{event:?}");
@@ -146,6 +148,7 @@ while let Some(event) = events.next().await {
 ```sh
 cargo run --release -- --list-devices
 cargo run --release -- --play track.dsf --exclusive
+cargo run --release -- --play track.flac --eq ParametricEQ.txt    # or a preset: --eq rock
 cargo run --release -- --transcode track.dsf track.flac --rate 88200 --bits 24
 cargo run --release -- --inspect track.mp3
 ```
