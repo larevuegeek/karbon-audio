@@ -1,6 +1,6 @@
 [package]
 name = "karbon-audio"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure Rust audio engine: decoding, bit-perfect playback and transcoding, with zero codec dependencies."
 authors = ["LaRevueGeeK <contact@rustmusic.dev>"]
 edition = "2024"
@@ -36,7 +36,7 @@ dts = ["dep:karbon-audio-lgpl", "karbon-audio-lgpl/dts"]
 aac-ps34 = ["dep:karbon-audio-lgpl", "karbon-audio-lgpl/aac-ps34"]
 
 [dependencies]
-karbon-audio-lgpl = { version = "0.1.0", path = "crates/karbon-audio-lgpl", optional = true }
+karbon-audio-lgpl = { version = "0.1.1", path = "crates/karbon-audio-lgpl", optional = true }
 serde = { version = "1.0", optional = true, features = ["derive"] }
 symphonia = { version = "0.6.1", optional = true, default-features = false, features = ["flac", "mpa", "wav", "aiff", "ogg", "isomp4", "all-meta", "aac", "alac", "pcm", "vorbis"] }
 

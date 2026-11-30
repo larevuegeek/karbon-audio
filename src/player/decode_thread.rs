@@ -575,8 +575,9 @@ impl DecodeThread {
                         let result = prepared.and_then(|prepared| {
                             if let Some(plan) = plan {
                                 let spec = prepared.decoder.spec();
+                                let previous = self.plans.iter().find(|(known, _)| *known == spec).map(|(_, plan)| *plan).unwrap_or_default();
                                 self.plans.retain(|(known, _)| *known != spec);
-                                self.plans.push((spec, plan));
+                                self.plans.push((spec, plan.merged(previous)));
                             }
                             self.open(prepared, &entry, frame, None)
                         });

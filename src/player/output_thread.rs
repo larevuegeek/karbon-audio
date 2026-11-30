@@ -802,16 +802,18 @@ impl OutputThread {
         strict.strict_exclusive = self.options.output.exclusive;
         match (self.opener)(spec, &strict) {
             Ok(output) => Ok(Opened::Ready(output)),
+            // Multicanal refusé (DAC ou carte stéréo) : réduction en stéréo, en PCM
+            Err(_) if spec.channels > 2 => Ok(Opened::Renegotiate(OutputPlan { stereo: true, ..OutputPlan::default() }, None)),
             Err(_) if spec.format == SampleFormat::Dsd => {
                 // Ni natif ni DoP : PCM 176,4 kHz (192 kHz pour la famille 48 kHz).
                 let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
-                Ok(Opened::Renegotiate(OutputPlan { rate: None, dsd_pcm_rate: Some(rate) }, None))
+                Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), ..OutputPlan::default() }, None))
             }
             Err(error) if strict.strict_exclusive && error.kind() == io::ErrorKind::Unsupported => {
                 for rate in candidate_rates(spec.sample_rate) {
                     let converted = AudioSpec { sample_rate: rate, format: SampleFormat::Float, ..spec };
                     if let Ok(output) = (self.opener)(converted, &strict) {
-                        return Ok(Opened::Renegotiate(OutputPlan { rate: Some(rate), dsd_pcm_rate: None }, Some((converted, output))));
+                        return Ok(Opened::Renegotiate(OutputPlan { rate: Some(rate), ..OutputPlan::default() }, Some((converted, output))));
                     }
                 }
                 // Aucune fréquence acceptée en exclusif : repli partagé (conversion système).

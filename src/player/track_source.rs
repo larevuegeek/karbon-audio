@@ -52,6 +52,20 @@ pub(super) struct OutputPlan {
     pub rate: Option<u32>,
     /// DSD refusé : converti en PCM à cette fréquence.
     pub dsd_pcm_rate: Option<u32>,
+    /// Multicanal refusé : réduit en stéréo (ITU-R BS.775).
+    pub stereo: bool,
+}
+
+impl OutputPlan {
+    /// Ce plan, complété par ce qu'un plan précédent imposait déjà (une sortie peut
+    /// refuser le multicanal, puis la fréquence obtenue).
+    pub(super) fn merged(self, previous: OutputPlan) -> OutputPlan {
+        OutputPlan {
+            rate: self.rate.or(previous.rate),
+            dsd_pcm_rate: self.dsd_pcm_rate.or(previous.dsd_pcm_rate),
+            stereo: self.stereo || previous.stereo,
+        }
+    }
 }
 
 pub(super) struct TrackSource {
@@ -65,6 +79,9 @@ pub(super) struct TrackSource {
     source: AudioSpec,
     scratch: Vec<Vec<f32>>,
     resampled: Vec<Vec<f32>>,
+    /// Coefficients de la réduction stéréo (vide : canaux conservés).
+    downmix: Vec<(f32, f32)>,
+    mixed: [Vec<f32>; 2],
     finished: bool,
 }
 
@@ -83,20 +100,25 @@ impl TrackSource {
         force_float: bool,
     ) -> io::Result<Self> {
         let mut decoder = prepared.decoder;
-        if decoder.spec().format == SampleFormat::Dsd
-            && let Some(rate) = plan.dsd_pcm_rate.or(fixed_rate)
-        {
-            decoder = Box::new(DsdPcmDecoder::new(decoder, rate)?);
+        let stereo = plan.stereo && decoder.spec().channels > 2;
+        if decoder.spec().format == SampleFormat::Dsd {
+            // La réduction stéréo se fait en PCM : un DSD multicanal y passe d'abord
+            let family = if decoder.spec().sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
+            if let Some(rate) = plan.dsd_pcm_rate.or(fixed_rate).or(stereo.then_some(family)) {
+                decoder = Box::new(DsdPcmDecoder::new(decoder, rate)?);
+            }
         }
         let source = decoder.spec();
         let pcm = source.format != SampleFormat::Dsd;
         let target_rate = plan.rate.or(fixed_rate).filter(|_| pcm).unwrap_or(source.sample_rate);
         let channels = usize::from(source.channels);
-        let resampler = (target_rate != source.sample_rate).then(|| AudioResampler::with_quality(source.sample_rate, target_rate, channels, quality));
+        let downmix = if stereo && pcm { crate::dsp::stereo_coefficients(channels) } else { Vec::new() };
+        let out_channels = if downmix.is_empty() { source.channels } else { 2 };
+        let resampler = (target_rate != source.sample_rate).then(|| AudioResampler::with_quality(source.sample_rate, target_rate, usize::from(out_channels), quality));
         let gain = gain_db.filter(|db| pcm && db.abs() > 1e-4).map(|db| 10f32.powf(db / 20.0));
         let gain = if force_float && pcm { Some(gain.unwrap_or(1.0)) } else { gain };
-        let processed = gain.is_some() || resampler.is_some();
-        let spec = if processed { AudioSpec { sample_rate: target_rate, channels: source.channels, format: SampleFormat::Float } } else { source };
+        let processed = gain.is_some() || resampler.is_some() || !downmix.is_empty();
+        let spec = if processed { AudioSpec { sample_rate: target_rate, channels: out_channels, format: SampleFormat::Float } } else { source };
         let total_frames = decoder.total_frames().map(|frames| frames * u64::from(target_rate) / u64::from(source.sample_rate.max(1)));
         Ok(Self {
             info: Arc::new(TrackInfo { id, item, path: prepared.path, spec, total_frames }),
@@ -106,7 +128,9 @@ impl TrackSource {
             quality,
             source,
             scratch: vec![Vec::new(); channels],
-            resampled: vec![Vec::new(); channels],
+            resampled: vec![Vec::new(); usize::from(out_channels)],
+            downmix,
+            mixed: [Vec::new(), Vec::new()],
             finished: false,
         })
     }
@@ -116,7 +140,7 @@ impl TrackSource {
         let (played, source) = (u64::from(self.info.spec.sample_rate), u64::from(self.source.sample_rate.max(1)));
         let reached = self.decoder.seek(frame * source / played.max(1))?;
         if let Some(resampler) = &self.resampler {
-            self.resampler = Some(AudioResampler::with_quality(resampler.input_rate(), resampler.output_rate(), usize::from(self.source.channels), self.quality));
+            self.resampler = Some(AudioResampler::with_quality(resampler.input_rate(), resampler.output_rate(), self.resampled.len(), self.quality));
         }
         self.finished = false;
         Ok(reached * played / source)
@@ -127,7 +151,7 @@ impl TrackSource {
         if self.finished {
             return Ok(false);
         }
-        let processed = self.gain.is_some() || self.resampler.is_some();
+        let processed = self.gain.is_some() || self.resampler.is_some() || !self.downmix.is_empty();
         let Some(block) = self.decoder.next_block()? else {
             self.finished = true;
             if let Some(resampler) = &mut self.resampler {
@@ -158,14 +182,19 @@ impl TrackSource {
                 AudioPlanes::Dsd(_) => {}
             }
         }
+        // Multicanal sur une sortie stéréo : réduction BS.775 avant le rééchantillonnage
+        if !self.downmix.is_empty() {
+            crate::dsp::downmix_stereo(&self.scratch, block.frames, &self.downmix, &mut self.mixed);
+        }
+        let planes: &[Vec<f32>] = if self.downmix.is_empty() { &self.scratch } else { &self.mixed };
         match &mut self.resampler {
             Some(resampler) => {
                 self.resampled.iter_mut().for_each(Vec::clear);
-                let input: Vec<&[f32]> = self.scratch.iter().map(Vec::as_slice).collect();
+                let input: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
                 resampler.process(&input, &mut self.resampled);
                 chunk.append_float(&self.resampled);
             }
-            None => chunk.append_float(&self.scratch),
+            None => chunk.append_float(planes),
         }
         Ok(true)
     }

@@ -715,3 +715,59 @@ fn equalizer_leaves_dop_untouched() {
     let music: Vec<u8> = recorded.dop.chunks(8).flat_map(|frame| [frame[2], frame[1]]).filter(|&byte| byte != 0x69).collect();
     assert_eq!(music, vec![0x0Fu8.reverse_bits(); 4 * 4096]);
 }
+
+/// WAV 16 bits 5.1 (L R C LFE Ls Rs) à 44,1 kHz, chaque canal à un niveau constant.
+fn wav_51(directory: &Path, levels: [i16; 6], frames: usize) -> PathBuf {
+    let mut data = Vec::new();
+    for _ in 0..frames {
+        for level in levels {
+            data.extend_from_slice(&level.to_le_bytes());
+        }
+    }
+    // En-tête WAVE : PCM, 6 canaux, 44 100 Hz, 529 200 o/s, blocs de 12 octets, 16 bits
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(b"WAVEfmt ");
+    for field in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 6u16.to_le_bytes().to_vec(), 44_100u32.to_le_bytes().to_vec(), 529_200u32.to_le_bytes().to_vec(), 12u16.to_le_bytes().to_vec(), 16u16.to_le_bytes().to_vec()] {
+        file.extend(field);
+    }
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    file.extend(data);
+    let size = (file.len() - 8) as u32;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    let path = directory.join("surround.wav");
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+#[test]
+fn surround_on_a_stereo_card_is_downmixed_bs775() {
+    let directory = TempDir::new("downmix");
+    let levels = [3_000i16, 6_000, 9_000, 30_000, 12_000, 15_000];
+    let path = wav_51(&directory.0, levels, 20_000);
+    let (inner, recorded) = mock(None, true);
+    // Carte stéréo : plus de deux canaux sont refusés
+    let opener: OutputOpener = Arc::new(move |spec: AudioSpec, options: &OutputOptions| {
+        if spec.channels > 2 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "deux canaux au plus"));
+        }
+        inner(spec, options)
+    });
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
+
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.opened.last().map(|format| format.channels), Some(2));
+    assert_eq!(recorded.samples.len(), 2);
+    let level = |index: usize| f64::from(levels[index]) / 32_768.0;
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    let norm = 1.0 + 2.0 * k;
+    let left = (level(0) + k * level(2) + k * level(4)) / norm;
+    let right = (level(1) + k * level(2) + k * level(5)) / norm;
+    let middle = recorded.samples[0].len() / 2;
+    assert!((recorded.samples[0][middle] - left).abs() < 1e-4, "{} ≠ {left}", recorded.samples[0][middle]);
+    assert!((recorded.samples[1][middle] - right).abs() < 1e-4, "{} ≠ {right}", recorded.samples[1][middle]);
+}
