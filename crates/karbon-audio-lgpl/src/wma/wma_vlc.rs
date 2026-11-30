@@ -2,8 +2,8 @@
 //! table est indexée par les `root` prochains bits, les mots plus longs passent par des
 //! sous-tables. Mots de 32 bits au plus.
 
-use crate::decoder::bit_reader::BitReader;
-use crate::decoder::invalid_data;
+use crate::bit_reader::BitReader;
+use crate::audio::invalid_data;
 use std::io;
 
 /// Entrée : bits 0-5 longueur (ou largeur de sous-table), bit 6 sous-table, bits 8-31 valeur

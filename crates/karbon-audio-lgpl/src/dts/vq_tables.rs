@@ -3,8 +3,11 @@
 //! reprises des tables de données de libavcodec (dcadata.c : ff_dca_adpcm_vb,
 //! ff_dca_high_freq_vq), recoupées avec l'exemple de la norme (première entrée ADPCM 9928).
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 /// D.10.1 : coefficients de prédiction ADPCM × 2^13, quatre par vecteur, adressés par PVQ.
-pub(super) static ADPCM_VQ: [[i16; 4]; 4096] = [
+pub static ADPCM_VQ: [[i16; 4]; 4096] = [
     [9928, -2618, -1093, -1263],
     [11077, -2876, -1747, -308],
     [10503, -1082, -1426, -1167],
@@ -4104,7 +4107,7 @@ pub(super) static ADPCM_VQ: [[i16; 4]; 4096] = [
 ];
 
 /// D.10.2 : sous-bandes hautes, 32 échantillons × 2^4 par vecteur, adressés par l'index VQ.
-pub(super) static HIGH_FREQUENCY_VQ: [[i8; 32]; 1024] = [
+pub static HIGH_FREQUENCY_VQ: [[i8; 32]; 1024] = [
     [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,

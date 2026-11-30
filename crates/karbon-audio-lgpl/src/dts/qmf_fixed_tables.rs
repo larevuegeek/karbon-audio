@@ -4,9 +4,12 @@
 //! des annexes D.8 et D.9 Ã  l'Ã©chelle 2^28,5 (32 bandes), 2^24,1 (LFE) et 2^29 (64 bandes),
 //! signes rÃ©arrangÃ©s pour la DCT entiÃ¨re.
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 /// Banc 32 bandes, reconstruction parfaite.
 #[rustfmt::skip]
-pub(super) const QMF32_PERFECT_FIXED: [i32; 512] = [
+pub const QMF32_PERFECT_FIXED: [i32; 512] = [
     0, 0, -3, -10, -35, -105, -218, -141,
     -170, -216, -239, -254, -257, -251, -235, -212,
     -267, -317, -362, -400, -425, -434, -427, -373,
@@ -75,7 +78,7 @@ pub(super) const QMF32_PERFECT_FIXED: [i32; 512] = [
 
 /// Banc 32 bandes, reconstruction non parfaite.
 #[rustfmt::skip]
-pub(super) const QMF32_NONPERFECT_FIXED: [i32; 512] = [
+pub const QMF32_NONPERFECT_FIXED: [i32; 512] = [
     -53, -64, -77, -91, -107, -124, -144, -165,
     -189, -215, -244, -277, -313, -353, -397, -447,
     502, 563, 631, 706, 789, 881, 983, 1095,
@@ -144,7 +147,7 @@ pub(super) const QMF32_NONPERFECT_FIXED: [i32; 512] = [
 
 /// Interpolation Ã— 64 du LFE, 8 prises par phase : `[32 phases Ã— 8]`, puis la moitiÃ© symÃ©trique.
 #[rustfmt::skip]
-pub(super) const LFE_FIR_64_FIXED: [i32; 256] = [
+pub const LFE_FIR_64_FIXED: [i32; 256] = [
     6103, 52170, -558064, 1592440, 6290049, 1502534, -546669, 53047,
     1930, 51089, -568920, 1683709, 6286575, 1414057, -534782, 53729,
     2228, 49794, -579194, 1776276, 6279634, 1327070, -522445, 54228,
@@ -181,7 +184,7 @@ pub(super) const LFE_FIR_64_FIXED: [i32; 256] = [
 
 /// Banc 64 bandes (X96).
 #[rustfmt::skip]
-pub(super) const QMF64_FIXED: [i32; 1024] = [
+pub const QMF64_FIXED: [i32; 1024] = [
     -38, -38, -43, -48, -52, -57, -62, -67,
     -73, -79, -85, -91, -98, -105, -113, -121,
     -129, -138, -147, -157, -167, -178, -190, -202,
@@ -314,7 +317,7 @@ pub(super) const QMF64_FIXED: [i32; 1024] = [
 
 /// Facteurs d'intensité conjointe en Q17, index transmis + 64 : les valeurs de l'annexe D.3 (6 chiffres significatifs) arrondies comme dans le décodeur de référence.
 #[rustfmt::skip]
-pub(super) const JOINT_SCALE_Q17: [i32; 129] = [
+pub const JOINT_SCALE_Q17: [i32; 129] = [
     3288, 3490, 3691, 3909, 4144, 4387, 4647, 4924,
     5218, 5528, 5855, 6199, 6568, 6963, 7374, 7810,
     8271, 8758, 9278, 9831, 10410, 11031, 11685, 12373,

@@ -1,5 +1,7 @@
 //! Tables de Huffman normatives (ISO/IEC 13818-7 annexe A, ISO/IEC 14496-3 tableaux 4.A.1 à 4.A.12).
 //! Une entrée par index de la norme : `(longueur << 24) | mot de code`.
+//! Identiques, entrée par entrée, aux tables `huff_ctab*` (mots de code) et `huff_ltab*`
+//! (longueurs) de l'encodeur de référence 3GPP TS 26.410 (26410-i00, `aac_rom.c`).
 
 /// Facteurs d'échelle : index = écart + 60.
 #[rustfmt::skip]

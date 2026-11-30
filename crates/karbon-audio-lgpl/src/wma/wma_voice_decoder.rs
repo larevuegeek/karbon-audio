@@ -14,10 +14,10 @@
 
 use super::wma_voice_tables::*;
 use super::wma_voice_transforms::Transforms;
-use crate::decoder::{
+use crate::audio::{
     AudioBlock, AudioPlanes, AudioSpec, PacketDecoder, SampleFormat, invalid_data, unsupported,
 };
-use crate::source::format::asf::AsfAudioStream;
+use super::WmaStream;
 use std::f64::consts::PI;
 use std::io;
 
@@ -401,7 +401,7 @@ pub(crate) struct WmaVoiceDecoder {
 }
 
 impl WmaVoiceDecoder {
-    pub(crate) fn new(stream: &AsfAudioStream) -> io::Result<Self> {
+    pub(crate) fn new(stream: &WmaStream) -> io::Result<Self> {
         let extra = &stream.extra;
         if extra.len() != 46 {
             return Err(invalid_data("Données de configuration WMA Voice invalides"));

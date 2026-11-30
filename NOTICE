@@ -1,4 +1,12 @@
-Karbon Audio includes code derived from third-party projects.
+Karbon Audio is licensed under the MIT License or the Apache License, Version 2.0, at
+your option (LICENSE-MIT, LICENSE-APACHE). It includes code derived from the third-party
+projects below; those parts keep their own license (BSD, Apache 2.0), whose notices
+follow and must be kept with any redistribution.
+
+The parts derived from FFmpeg (WMA decoders, some DTS and AAC Parametric Stereo tables) are
+not in this crate: they live in the separate karbon-audio-lgpl crate
+(crates/karbon-audio-lgpl/, LGPL 2.1 or later), enabled by the `wma`, `dts` and `aac-ps34`
+features.
 
 Musepack decoder (src/decoder/musepack/): ported from libmpcdec, part of the Musepack
 reference implementation (https://www.musepack.net/), distributed under the BSD license:
@@ -77,7 +85,7 @@ implementation (https://www.speex.org/), distributed under the BSD license:
 AMR-NB and AMR-WB decoders (src/decoder/amr/): ported from opencore-amr 0.1.6
 (https://sourceforge.net/projects/opencore-amr/), the Android OpenCORE
 implementation of the 3GPP AMR codecs, distributed under the Apache License,
-Version 2.0 (full text in licenses/Apache-2.0.txt):
+Version 2.0 (full text in LICENSE-APACHE):
 
   Copyright (C) 1998-2009 PacketVideo
 

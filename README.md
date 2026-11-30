@@ -56,12 +56,17 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 | `output` | `output`: WASAPI, ALSA, CoreAudio, DoP (the only external dependency, `windows-sys`, is Windows-only) |
 | `player` | `player`: queue, gapless, seek, crossfade (enables `output` and `transcode`) |
 | `serde` (off by default) | `Serialize`/`Deserialize` on public data types: player status, events and queue, tags, metadata, library records |
+| `wma` | WMA v1/v2, Pro, Lossless and Voice decoding (from `karbon-audio-lgpl`, LGPL) |
+| `dts` | DTS decoding: Core, DTS-HD and DTS Express (tables from `karbon-audio-lgpl`, LGPL) |
+| `aac-ps34` | AAC Parametric Stereo beyond baseline: IPD/OPD and 34 bands (tables from `karbon-audio-lgpl`, LGPL) |
 
 A headless server can skip the sound card code:
 
 ```toml
-karbon-audio = { version = "0.1", default-features = false, features = ["transcode"] }
+karbon-audio = { version = "0.1", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
 ```
+
+Without `wma`, `dts` and `aac-ps34`, the build contains no LGPL code at all (see [License](#license)): WMA and DTS files are still probed and their tags read, but decoding them returns `Unsupported`, and HE-AAC v2 streams that use IPD/OPD or 34 bands are rendered with baseline Parametric Stereo.
 
 ## Example
 
@@ -174,4 +179,10 @@ Detailed documentation (in French) lives in [docs/](docs/README.md): formats, co
 
 ## License
 
-To be decided before the first release. Some numeric tables were extracted from FFmpeg's data files (LGPL 2.1+, no code copied); their provenance is listed in [docs/decodage.md](docs/decodage.md#provenance-des-tables-numériques). The Musepack and Speex decoders are ports of libmpcdec and libspeex (BSD licenses), the AMR decoders a port of opencore-amr (Apache License 2.0, text in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)); see [NOTICE](NOTICE).
+Licensed under either of [MIT](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE), at your option.
+
+The parts derived from FFmpeg live in a separate crate, [karbon-audio-lgpl](crates/karbon-audio-lgpl), under the **LGPL 2.1 or later**: the WMA decoders (WMA has no public specification and they follow FFmpeg's decoder closely), and the DTS and AAC Parametric Stereo tables that the standards do not publish. The `wma`, `dts` and `aac-ps34` features pull it in and are enabled by default; turn them off for a build with no LGPL code. Since Rust links statically, shipping a binary that includes them means users must be able to relink it with a modified karbon-audio-lgpl (for example, by providing your source code or object files).
+
+The Musepack and Speex decoders are ports of libmpcdec and libspeex (BSD licenses), the AMR decoders a port of opencore-amr (Apache License 2.0); their notices are in [NOTICE](NOTICE). Table provenance is listed in [docs/decodage.md](docs/decodage.md#provenance-des-tables-numériques).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

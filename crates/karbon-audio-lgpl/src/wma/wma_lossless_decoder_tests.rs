@@ -23,12 +23,11 @@ impl BitWriter {
 }
 
 /// Flux stéréo à 44,1 kHz : une seule tuile par trame (2048 échantillons), sans préfixe.
-fn test_stream(bits: u16, block_align: u16) -> AsfAudioStream {
+fn test_stream(bits: u16, block_align: u16) -> WmaStream {
     let mut extra = vec![0u8; 18];
     extra[0..2].copy_from_slice(&bits.to_le_bytes());
     extra[2] = 3; // Masque : avant gauche et droit.
-    AsfAudioStream {
-        number: 1,
+    WmaStream {
         format_tag: 0x0163,
         channels: 2,
         sample_rate: 44_100,
@@ -36,7 +35,6 @@ fn test_stream(bits: u16, block_align: u16) -> AsfAudioStream {
         block_align,
         bits_per_sample: bits,
         extra,
-        spread: None,
     }
 }
 
@@ -235,49 +233,6 @@ fn survives_random_packets() {
     }
 }
 
-/// Fichiers réels abîmés (bits inversés, troncatures) : `WMA_LOSSLESS_DIR=<dossier>`.
-#[test]
-#[ignore]
-fn fuzz_real_files() {
-    let Ok(dir) = std::env::var("WMA_LOSSLESS_DIR") else {
-        return;
-    };
-    let mut seed: u64 = 42;
-    let mut next = || {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (seed >> 33) as usize
-    };
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        let original = std::fs::read(&path).unwrap();
-        for round in 0..40 {
-            let mut data = original.clone();
-            let flips = 1 + next() % 200;
-            for _ in 0..flips {
-                let at = 6000 + next() % (data.len().saturating_sub(6000).max(1));
-                if at < data.len() {
-                    data[at] ^= 1 << (next() % 8);
-                }
-            }
-            if round % 5 == 0 {
-                data.truncate(6000 + next() % data.len().max(1));
-            }
-            let Ok(mut decoder) = crate::decoder::wma::WmaDecoder::from_source(
-                Box::new(std::io::Cursor::new(data)),
-                crate::decoder::DecoderOptions::default(),
-            ) else {
-                continue;
-            };
-            let mut guard = 0;
-            while let Ok(Some(_)) = crate::decoder::AudioDecoder::next_block(&mut decoder) {
-                guard += 1;
-                assert!(guard < 1_000_000);
-            }
-        }
-        println!("{} : ok", path.display());
-    }
-}
-
 /// Paquets d'un flux synthétique : trames PCM brutes à cheval sur les paquets.
 fn synthetic_packets(bits: u32, frames: usize, block_align: usize) -> Vec<Vec<u8>> {
     let log2_frame_size = log2(block_align as u32) + 4;
@@ -325,99 +280,3 @@ fn counting_matches_decoding_per_packet() {
     }
 }
 
-fn lossless_files() -> Vec<std::path::PathBuf> {
-    let Ok(dir) = std::env::var("WMA_LOSSLESS_DIR") else {
-        return Vec::new();
-    };
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect()
-}
-
-/// Paquets (`block_align` au plus) des objets d'un fichier, comme `WmaDecoder` les transmet.
-fn file_packets(path: &std::path::Path) -> Option<(AsfAudioStream, Vec<Vec<u8>>)> {
-    use crate::source::format::asf::AsfReader;
-    let mut reader = AsfReader::open(Box::new(std::fs::File::open(path).ok()?)).ok()?;
-    let stream = reader.header().audio.clone();
-    if stream.format_tag != 0x0163 {
-        return None;
-    }
-    let mut packets = Vec::new();
-    while let Some(object) = reader.next_object().unwrap() {
-        packets.extend(object.data.chunks(usize::from(stream.block_align)).map(<[u8]>::to_vec));
-    }
-    Some((stream, packets))
-}
-
-/// Fichiers réels (`WMA_LOSSLESS_DIR=<dossier>`) : comptes égaux par paquet, et vitesses.
-#[test]
-#[ignore]
-fn counting_matches_decoding_on_real_files() {
-    for path in lossless_files() {
-        let Some((stream, packets)) = file_packets(&path) else { continue };
-        let mut decoder = WmaLosslessDecoder::new(&stream).unwrap();
-        let mut counter = WmaLosslessDecoder::new(&stream).unwrap();
-        let mut decoded = Vec::new();
-        let start = std::time::Instant::now();
-        for packet in packets.iter().map(Vec::as_slice).chain([&[][..]]) {
-            decoded.push(decoder.decode(packet).unwrap().frames as u64);
-        }
-        let decode_time = start.elapsed();
-        let start = std::time::Instant::now();
-        let counted: Vec<u64> = packets
-            .iter()
-            .map(Vec::as_slice)
-            .chain([&[][..]])
-            .map(|packet| counter.count_packet(packet).unwrap())
-            .collect();
-        let count_time = start.elapsed();
-        assert_eq!(counted, decoded, "{}", path.display());
-        println!(
-            "{} : {} paquets, {} échantillons, décodage {decode_time:?}, comptage {count_time:?}",
-            path.display(),
-            packets.len(),
-            decoded.iter().sum::<u64>()
-        );
-    }
-}
-
-/// Après `reset` au paquet k, sortie de chaque paquet comparée à celle du décodage continu.
-#[test]
-#[ignore]
-fn output_after_reset_versus_continuous() {
-    for path in lossless_files() {
-        let Some((stream, packets)) = file_packets(&path) else { continue };
-        let mut decoder = WmaLosslessDecoder::new(&stream).unwrap();
-        let continuous: Vec<Vec<i32>> = packets
-            .iter()
-            .map(|packet| decoder.decode(packet).unwrap().int_plane(0).unwrap().to_vec())
-            .collect();
-        let mut tally = std::collections::BTreeMap::new();
-        for k in 0..packets.len() {
-            let mut decoder = WmaLosslessDecoder::new(&stream).unwrap();
-            if k > 0 {
-                decoder.decode(&packets[k - 1]).unwrap();
-            }
-            decoder.reset();
-            for index in k..(k + 8).min(packets.len()) {
-                let block = decoder.decode(&packets[index]).unwrap();
-                let out = block.int_plane(0).unwrap();
-                let reference = &continuous[index];
-                let kind = if out.is_empty() {
-                    "vide"
-                } else if out == &reference[..] {
-                    "identique"
-                } else if reference.starts_with(out) {
-                    "préfixe"
-                } else if reference.ends_with(out) {
-                    "suffixe"
-                } else {
-                    "autre"
-                };
-                *tally.entry(kind).or_insert(0) += 1;
-            }
-        }
-        println!("{} : {tally:?}", path.display());
-    }
-}

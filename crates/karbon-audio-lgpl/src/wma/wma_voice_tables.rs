@@ -2,6 +2,9 @@
 //! des sources FFmpeg `libavcodec/wmavoice_data.h` (LGPL 2.1 ou ultérieure) : elles ne
 //! sont publiées nulle part ailleurs. Tableaux multidimensionnels rangés à plat.
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 #[rustfmt::skip]
 pub(super) const DQ_LSP10I: [u8; 3840] = [
     125, 109, 84, 55, 34, 51, 109, 112, 118, 132, 122, 102, 78, 80, 132, 119,

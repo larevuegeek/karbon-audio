@@ -1,8 +1,7 @@
 use super::*;
-use crate::decoder::aac::aac_ps_tables::{
-    HUFF_ICC_DF, HUFF_ICC_DT, HUFF_IID_DF0, HUFF_IID_DF1, HUFF_IID_DT0, HUFF_IID_DT1, HUFF_IPD_DF, HUFF_IPD_DT,
-    HUFF_OPD_DF, HUFF_OPD_DT,
-};
+use crate::decoder::aac::aac_ps_tables::{HUFF_ICC_DF, HUFF_ICC_DT, HUFF_IID_DF0, HUFF_IID_DF1, HUFF_IID_DT0, HUFF_IID_DT1};
+#[cfg(feature = "aac-ps34")]
+use crate::decoder::aac::aac_ps_tables::{HUFF_IPD_DF, HUFF_IPD_DT, HUFF_OPD_DF, HUFF_OPD_DT};
 
 #[derive(Default)]
 struct BitWriter {
@@ -48,13 +47,16 @@ fn codewords(tree: &[[i8; 2]]) -> Vec<(u32, usize, i32)> {
 /// décodeur relit chaque mot.
 #[test]
 fn huffman_trees_cover_their_alphabets() {
-    let trees: [(&[[i8; 2]], i32); 20] = [
+    #[allow(unused_mut)]
+    let mut trees: Vec<(&[[i8; 2]], i32)> = vec![
         (&HUFF_ENV_1_5DB_T, 60), (&HUFF_ENV_1_5DB_F, 60), (&HUFF_ENV_BAL_1_5DB_T, 24), (&HUFF_ENV_BAL_1_5DB_F, 24),
         (&HUFF_ENV_3_0DB_T, 31), (&HUFF_ENV_3_0DB_F, 31), (&HUFF_ENV_BAL_3_0DB_T, 12), (&HUFF_ENV_BAL_3_0DB_F, 12),
         (&HUFF_NOISE_3_0DB_T, 31), (&HUFF_NOISE_BAL_3_0DB_T, 12),
         (&HUFF_IID_DF0, 14), (&HUFF_IID_DT0, 14), (&HUFF_IID_DF1, 30), (&HUFF_IID_DT1, 30),
-        (&HUFF_ICC_DF, 7), (&HUFF_ICC_DT, 7), (&HUFF_IPD_DF, -1), (&HUFF_IPD_DT, -1), (&HUFF_OPD_DF, -1), (&HUFF_OPD_DT, -1),
+        (&HUFF_ICC_DF, 7), (&HUFF_ICC_DT, 7),
     ];
+    #[cfg(feature = "aac-ps34")]
+    trees.extend([(&HUFF_IPD_DF[..], -1), (&HUFF_IPD_DT[..], -1), (&HUFF_OPD_DF[..], -1), (&HUFF_OPD_DT[..], -1)]);
     for (tree, lav) in trees {
         let words = codewords(tree);
         let mut values: Vec<i32> = words.iter().map(|word| word.2).collect();

@@ -13,12 +13,12 @@
 
 use super::wma_tables::*;
 use super::wma_vlc::Vlc;
-use crate::decoder::aac::{DctBuffers, Imdct};
-use crate::decoder::bit_reader::BitReader;
-use crate::decoder::{
+use crate::imdct::{DctBuffers, Imdct};
+use crate::bit_reader::BitReader;
+use crate::audio::{
     AudioBlock, AudioPlanes, AudioSpec, PacketDecoder, SampleFormat, invalid_data, unsupported,
 };
-use crate::source::format::asf::AsfAudioStream;
+use super::WmaStream;
 use std::f64::consts::PI;
 use std::io;
 use std::sync::OnceLock;
@@ -139,7 +139,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(stream: &AsfAudioStream) -> io::Result<Self> {
+    fn new(stream: &WmaStream) -> io::Result<Self> {
         let version = if stream.format_tag == 0x0160 { 1 } else { 2 };
         let extra = &stream.extra;
         let flags2 = match version {
@@ -480,7 +480,7 @@ pub(crate) struct WmaV2Decoder {
 }
 
 impl WmaV2Decoder {
-    pub(crate) fn new(stream: &AsfAudioStream) -> io::Result<Self> {
+    pub(crate) fn new(stream: &WmaStream) -> io::Result<Self> {
         if stream.block_align == 0 {
             return Err(invalid_data("Taille de paquet WMA nulle"));
         }

@@ -2,6 +2,9 @@
 //! des sources FFmpeg `libavcodec/wmaprodata.h` (LGPL 2.1 ou ultérieure) : elles ne sont
 //! publiées nulle part ailleurs.
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 /// Fréquences (Hz) délimitant les bandes de facteurs d'échelle.
 #[rustfmt::skip]
 pub(super) const CRITICAL_FREQUENCIES: [u32; 28] = [

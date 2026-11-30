@@ -1,14 +1,10 @@
-//! Tables Parametric Stereo (ISO/IEC 14496-3, 8.6.4 et annexe 8.B).
+//! Tables Parametric Stereo (ISO/IEC 14496-3, 8.6.4 et annexe 8.B), PS de base à 20 bandes.
 //!
-//! Fichier généré (`gen_tables.py`). Provenance :
-//! - 3GPP TS 26.410 (26410-i00, `sbr_rom.c`, PS de base à 20 bandes) : arbres de Huffman IID
-//!   (grossier, fin) et ICC, prototypes g8 et g2 du filtre hybride à 20 bandes ;
-//! - FFmpeg (`aacpsdata.c`, `aacps_tablegen.h`, LGPL 2.1 ou ultérieure), faute de texte public
-//!   de la norme pour les outils hors PS de base : codes IPD/OPD, prototypes g12, g8 et g4 du
-//!   filtre hybride à 34 bandes, correspondances k -> i (tableaux 8.48 et 8.49) et fréquences
-//!   centrales des sous-bandes hybrides à 34 bandes. Seules des valeurs numériques en sont
-//!   extraites, par script ; les listes (symbole, longueur) IID/ICC de FFmpeg ont été vérifiées
-//!   identiques aux arbres 3GPP.
+//! Fichier généré (`gen_tables.py`). Provenance : 3GPP TS 26.410 (26410-i00, `sbr_rom.c`) :
+//! arbres de Huffman IID (grossier, fin) et ICC, prototypes g8 et g2 du filtre hybride à
+//! 20 bandes ; `K_TO_I_20` découle de `groupBorders` et `bins2groupMap` (vérifié identique).
+//! Les tables des outils hors PS de base (IPD/OPD, 34 bandes) viennent du crate
+//! `karbon-audio-lgpl` (feature `aac-ps34`).
 //! Codage des arbres : comme `aac_sbr_tables`.
 
 /// iid_df0 (3GPP `aBookPsIidFreqDecode`).
@@ -71,45 +67,32 @@ pub(crate) const HUFF_ICC_DT: [[i8; 2]; 14] = [
     [-70, 13], [-71, -57],
 ];
 
-/// ipd_df (FFmpeg `aacpsdata.c`).
-pub(crate) const HUFF_IPD_DF: [[i8; 2]; 7] = [
-    [1, -64], [2, 4], [-63, 3], [-60, -59], [5, 6], [-61, -58],
-    [-62, -57],
-];
-
-/// ipd_dt (FFmpeg `aacpsdata.c`).
-pub(crate) const HUFF_IPD_DT: [[i8; 2]; 7] = [
-    [1, -64], [2, 6], [3, 5], [-59, 4], [-60, -61], [-62, -58],
-    [-63, -57],
-];
-
-/// opd_df (FFmpeg `aacpsdata.c`).
-pub(crate) const HUFF_OPD_DF: [[i8; 2]; 7] = [
-    [1, -64], [2, 3], [-57, -63], [4, 5], [-61, -58], [-62, 6],
-    [-59, -60],
-];
-
-/// opd_dt (FFmpeg `aacpsdata.c`).
-pub(crate) const HUFF_OPD_DT: [[i8; 2]; 7] = [
-    [1, -64], [2, 6], [3, 4], [-59, -62], [-58, 5], [-60, -61],
-    [-63, -57],
-];
-
 /// Prototype g8 (20 bandes) : 7 premières valeurs du filtre symétrique à 13 points
 /// (3GPP `p8_13`, en valeur absolue comme dans la norme).
 pub(crate) const PROTO_20_Q8: [f32; 7] = [0.00746082949812, 0.02270420949825, 0.04546865930473, 0.07266113929591, 0.09885108575264, 0.11793710567217, 0.125,];
 /// Prototype réel g2 des sous-bandes QMF 1 et 2 (20 bandes, 3GPP `p2_6`).
 pub(crate) const PROTO_20_Q2: [f32; 7] = [0.0, 0.01899487526049, 0.0, -0.07293139167538, 0.0, 0.30596630545168, 0.5];
-/// Prototype Q12 (34 bandes, FFmpeg `g0_Q12`).
-pub(crate) const PROTO_34_Q12: [f32; 7] = [0.04081179924692, 0.03812810994926, 0.05144908135699, 0.06399831151592, 0.07428313801106, 0.08100347892914, 0.08333333333333,];
-/// Prototype Q8 (34 bandes, FFmpeg `g1_Q8`).
-pub(crate) const PROTO_34_Q8: [f32; 7] = [0.01565675600122, 0.03752716391991, 0.05417891378782, 0.08417044116767, 0.10307344158036, 0.12222452249753, 0.125,];
-/// Prototype Q4 (34 bandes, FFmpeg `g2_Q4`).
-pub(crate) const PROTO_34_Q4: [f32; 7] = [-0.05908211155639, -0.04871498374946, 0.0, 0.07778723915851, 0.16486303567403, 0.23279856662996, 0.25,];
 
-/// Bande de paramètres de chaque sous-bande hybride, 20 bandes (tableau 8.48).
+/// Bande de paramètres de chaque sous-bande hybride, 20 bandes (tableau 8.48) :
+/// `bins2groupMap` pour les dix sous-bandes hybrides, puis chaque groupe QMF de
+/// `groupBorders` déplié (3GPP TS 26.410, `sbr_rom.c`).
 pub(crate) const K_TO_I_20: [u8; 71] = [1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19];
-/// Bande de paramètres de chaque sous-bande hybride, 34 bandes (tableau 8.49).
-pub(crate) const K_TO_I_34: [u8; 91] = [0, 1, 2, 3, 4, 5, 6, 6, 7, 2, 1, 0, 10, 10, 4, 5, 6, 7, 8, 9, 10, 11, 12, 9, 14, 11, 12, 13, 14, 15, 16, 13, 16, 17, 18, 19, 20, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 26, 27, 27, 27, 28, 28, 28, 29, 29, 29, 30, 30, 30, 31, 31, 31, 31, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33];
-/// Fréquences centrales des 32 premières sous-bandes hybrides à 34 bandes, en 1/24 de bande QMF.
-pub(crate) const F_CENTER_34: [i8; 32] = [2, 6, 10, 14, 18, 22, 26, 30, 34, -10, -6, -2, 51, 57, 15, 21, 27, 33, 39, 45, 54, 66, 78, 42, 102, 66, 78, 90, 102, 114, 126, 90];
+
+#[cfg(feature = "aac-ps34")]
+pub(crate) use karbon_audio_lgpl::aac_ps::{
+    F_CENTER_34, HUFF_IPD_DF, HUFF_IPD_DT, HUFF_OPD_DF, HUFF_OPD_DT, K_TO_I_34, PROTO_34_Q4,
+    PROTO_34_Q8, PROTO_34_Q12,
+};
+
+// Sans la feature `aac-ps34`, le mode 34 bandes n'est jamais choisi (`PsData::is34bands` reste
+// faux) : tables neutres, jamais lues.
+#[cfg(not(feature = "aac-ps34"))]
+pub(crate) const PROTO_34_Q12: [f32; 7] = [0.0; 7];
+#[cfg(not(feature = "aac-ps34"))]
+pub(crate) const PROTO_34_Q8: [f32; 7] = [0.0; 7];
+#[cfg(not(feature = "aac-ps34"))]
+pub(crate) const PROTO_34_Q4: [f32; 7] = [0.0; 7];
+#[cfg(not(feature = "aac-ps34"))]
+pub(crate) const K_TO_I_34: [u8; 91] = [0; 91];
+#[cfg(not(feature = "aac-ps34"))]
+pub(crate) const F_CENTER_34: [i8; 32] = [0; 32];

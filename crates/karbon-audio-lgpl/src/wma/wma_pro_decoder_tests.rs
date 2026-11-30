@@ -2,13 +2,12 @@ use super::*;
 
 /// Flux à 44,1 kHz, 16 bits : masque de canaux WAVE et drapeaux de décodage (0x40 : préfixe
 /// de longueur, bits 3-5 : log2 du nombre maximal de sous-trames, 0x80 : compression).
-fn stream(channels: u16, mask: u32, flags: u16, block_align: u16) -> AsfAudioStream {
+fn stream(channels: u16, mask: u32, flags: u16, block_align: u16) -> WmaStream {
     let mut extra = vec![0u8; 18];
     extra[0..2].copy_from_slice(&16u16.to_le_bytes());
     extra[2..6].copy_from_slice(&mask.to_le_bytes());
     extra[14..16].copy_from_slice(&flags.to_le_bytes());
-    AsfAudioStream {
-        number: 1,
+    WmaStream {
         format_tag: 0x0162,
         channels,
         sample_rate: 44_100,
@@ -16,7 +15,6 @@ fn stream(channels: u16, mask: u32, flags: u16, block_align: u16) -> AsfAudioStr
         block_align,
         bits_per_sample: 16,
         extra,
-        spread: None,
     }
 }
 
@@ -131,48 +129,3 @@ fn corrupt_packets_never_panic() {
     }
 }
 
-/// Paquets réels (corpus public, s'il est téléchargé) altérés octet par octet.
-#[test]
-fn mutated_real_packets_never_panic() {
-    use crate::source::format::asf::AsfReader;
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/audio-corpus/files/mutagen/tests/data/silence-2.wma");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return;
-    };
-    let mut reader = AsfReader::open(Box::new(file)).unwrap();
-    let stream = reader.header().audio.clone();
-    let size = usize::from(stream.block_align);
-    let mut packets = Vec::new();
-    while let Some(object) = reader.next_object().unwrap() {
-        packets.extend(object.data.chunks_exact(size).map(<[u8]>::to_vec));
-    }
-    assert!(!packets.is_empty());
-    // Trames annoncées par les champs de longueur : celles que le décodage continu rend (la
-    // première n'est pas rendue, la dernière peut être découpée).
-    let mut decoder = WmaProDecoder::new(&stream).unwrap();
-    let (mut announced, mut decoded) = (0, 0);
-    for (index, packet) in packets.iter().enumerate() {
-        let frames = decoder.packet_frames(packet).unwrap() as usize * 2048;
-        let output = decoder.decode(packet).unwrap().frames;
-        if index == 0 {
-            assert_eq!(output, frames - 2048);
-        }
-        announced += frames;
-        decoded += output;
-    }
-    assert!(decoded + 2048 <= announced && decoded + 2 * 2048 > announced);
-    let mut seed = 0x0BAD_5EED_u64;
-    for round in 0..20 {
-        let mut decoder = WmaProDecoder::new(&stream).unwrap();
-        for packet in &packets {
-            let mut packet = packet.clone();
-            for _ in 0..1 + round % 4 {
-                let at = usize::from(noise(&mut seed)) * usize::from(noise(&mut seed)) % size;
-                packet[at] ^= 1 << (noise(&mut seed) % 8);
-            }
-            let _ = decoder.decode(&packet);
-        }
-        let _ = decoder.decode(&[]);
-    }
-}

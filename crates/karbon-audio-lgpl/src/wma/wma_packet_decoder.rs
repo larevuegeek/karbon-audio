@@ -4,13 +4,13 @@ use super::wma_lossless_decoder::WmaLosslessDecoder;
 use super::wma_pro_decoder::WmaProDecoder;
 use super::wma_v2_decoder::WmaV2Decoder;
 use super::wma_voice_decoder::WmaVoiceDecoder;
-use crate::decoder::{AudioPlanes, PacketDecoder, unsupported};
-use crate::source::format::asf::AsfAudioStream;
+use crate::audio::{AudioPlanes, PacketDecoder, unsupported};
+use super::WmaStream;
 use std::io;
 
 /// Variante WMA, d'après le champ `wFormatTag`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WmaVariant {
+pub enum WmaVariant {
     V1,
     V2,
     Pro,
@@ -19,7 +19,7 @@ pub(crate) enum WmaVariant {
 }
 
 impl WmaVariant {
-    pub(crate) fn from_tag(tag: u16) -> Option<Self> {
+    pub fn from_tag(tag: u16) -> Option<Self> {
         match tag {
             0x0160 => Some(Self::V1),
             0x0161 => Some(Self::V2),
@@ -34,7 +34,7 @@ impl WmaVariant {
 /// Décodeur de paquets WMA : chaque paquet fait `block_align` octets ; un paquet vide signale
 /// la fin du flux et rend les échantillons encore retenus. `reset` oublie l'état lié aux
 /// paquets précédents (comme le `flush` de FFmpeg) ; l'état initial équivaut à un `reset`.
-pub(crate) trait WmaPacketDecoder: PacketDecoder {
+pub trait WmaPacketDecoder: PacketDecoder {
     /// Échantillons retirés au début du flux (retard du décodeur, comme FFmpeg).
     fn delay(&self) -> u64;
     /// Granularité des positions : échantillons d'une trame.
@@ -167,7 +167,7 @@ impl WmaPacketDecoder for WmaVoiceDecoder {
     }
 }
 
-pub(crate) fn make_wma_decoder(stream: &AsfAudioStream) -> io::Result<Box<dyn WmaPacketDecoder>> {
+pub fn make_wma_decoder(stream: &WmaStream) -> io::Result<Box<dyn WmaPacketDecoder>> {
     match WmaVariant::from_tag(stream.format_tag) {
         Some(WmaVariant::V1 | WmaVariant::V2) => Ok(Box::new(WmaV2Decoder::new(stream)?)),
         Some(WmaVariant::Pro) => Ok(Box::new(WmaProDecoder::new(stream)?)),

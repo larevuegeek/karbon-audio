@@ -1,6 +1,9 @@
 //! Objets ASF : identifiants (GUID), en-têtes d'objets lus par seek sous budget, et lecture
 //! des champs little-endian d'une tranche.
 
+// Sans la feature `wma`, seule la sonde utilise ce module (le lecteur de paquets est retiré).
+#![cfg_attr(not(feature = "wma"), allow(dead_code))]
+
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub(crate) type Guid = [u8; 16];

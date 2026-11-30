@@ -5,6 +5,7 @@
 use crate::decoder::aac::AacDecoder;
 use crate::decoder::ac3::{Ac3PacketDecoder, ac3_config_from_frame};
 use crate::decoder::alac::AlacDecoder;
+#[cfg(feature = "dts")]
 use crate::decoder::dts::DtsPacketDecoder;
 use crate::decoder::flac::FlacPacketDecoder;
 use crate::decoder::mpeg_audio::{FrameHeader, MpegFrameDecoder};
@@ -53,6 +54,11 @@ pub(super) fn open_packet_decoder(
             return Ok((Box::new(decoder), preroll));
         }
     }
+    #[cfg(not(feature = "dts"))]
+    if track.codec == MatroskaCodec::Dts {
+        return Err(unsupported(crate::decoder::audio_decoder_factory::DTS_DISABLED));
+    }
+    #[cfg(feature = "dts")]
     if track.codec == MatroskaCodec::Dts {
         // Disposition d'après les premiers paquets (l'XLL peut n'apparaître qu'après le Core).
         let mut packets = Vec::new();

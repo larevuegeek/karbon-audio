@@ -1,6 +1,9 @@
 //! En-tête ASF : propriétés du fichier, flux audio (WAVEFORMATEX, étalement d'erreurs) et
 //! position des paquets. Parcours par seek : pochettes et métadonnées ne sont jamais chargées.
 
+// Sans la feature `wma`, seule la sonde utilise ce module (le lecteur de paquets est retiré).
+#![cfg_attr(not(feature = "wma"), allow(dead_code))]
+
 use super::asf_object::*;
 use crate::source::codec::AudioCodec;
 use std::io::{self, Read, Seek, SeekFrom};

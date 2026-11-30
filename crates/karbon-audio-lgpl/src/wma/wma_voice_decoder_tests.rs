@@ -1,10 +1,7 @@
 use super::*;
-use crate::source::format::asf::AsfReader;
-use std::fs::File;
-use std::time::Instant;
 
 /// Flux WMA Voice minimal : 8 kHz, post-filtre actif, arbre des types de trame valide.
-fn stream(flags: u32, block_align: u16) -> AsfAudioStream {
+fn stream(flags: u32, block_align: u16) -> WmaStream {
     let mut extra = vec![0u8; 46];
     extra[18..22].copy_from_slice(&flags.to_le_bytes());
     // 17 types : trois codes par longueur (0 à 4), puis deux.
@@ -16,8 +13,7 @@ fn stream(flags: u32, block_align: u16) -> AsfAudioStream {
         writer.put(3, n / 3);
     }
     extra[22..22 + 7].copy_from_slice(&writer.bytes[..7]);
-    AsfAudioStream {
-        number: 1,
+    WmaStream {
         format_tag: 0x000A,
         channels: 1,
         sample_rate: 8000,
@@ -25,7 +21,6 @@ fn stream(flags: u32, block_align: u16) -> AsfAudioStream {
         block_align,
         bits_per_sample: 16,
         extra,
-        spread: None,
     }
 }
 
@@ -76,45 +71,3 @@ fn prng_stays_in_range() {
     }
 }
 
-/// Fichiers réels (`WMA_VOICE_DIR`) : décodage complet, puis paquets altérés sans panique,
-/// et mesure de vitesse (meilleur de 10 passes).
-#[test]
-#[ignore = "Définir WMA_VOICE_DIR (fichiers wmavoice_*.wma)"]
-fn real_files_decode_and_survive_corruption() {
-    let directory = std::env::var("WMA_VOICE_DIR").unwrap();
-    for entry in std::fs::read_dir(directory).unwrap() {
-        let path = entry.unwrap().path();
-        let mut reader = AsfReader::open(Box::new(File::open(&path).unwrap())).unwrap();
-        let stream = reader.header().audio.clone();
-        let align = usize::from(stream.block_align);
-        let mut packets = Vec::new();
-        while let Some(object) = reader.next_object().unwrap() {
-            packets.extend(object.data.chunks(align).map(<[u8]>::to_vec));
-        }
-        let mut best = f64::MAX;
-        let mut total = 0;
-        for _ in 0..10 {
-            let mut decoder = WmaVoiceDecoder::new(&stream).unwrap();
-            let started = Instant::now();
-            total = 0;
-            for packet in &packets {
-                total += decoder.decode(packet).map_or(0, |block| block.frames);
-            }
-            total += decoder.decode(&[]).map_or(0, |block| block.frames);
-            best = best.min(started.elapsed().as_secs_f64());
-        }
-        println!("{} : {total} échantillons, {:.2} ms", path.display(), best * 1000.0);
-        let mut decoder = WmaVoiceDecoder::new(&stream).unwrap();
-        let mut state = 99u32;
-        for packet in &packets {
-            let mut damaged = packet.clone();
-            for _ in 0..3 {
-                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                let bit = (state >> 8) as usize % (damaged.len() * 8);
-                damaged[bit / 8] ^= 1 << (bit % 8);
-            }
-            let _ = decoder.decode(&damaged);
-        }
-        let _ = decoder.decode(&[]);
-    }
-}

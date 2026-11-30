@@ -6,6 +6,7 @@ use super::amr::AmrDecoder;
 use super::ape::ApeDecoder;
 use super::dsd::DsdDecoder;
 use super::dst::DstDecoder;
+#[cfg(feature = "dts")]
 use super::dts::DtsDecoder;
 use super::flac::FlacDecoder;
 use super::matroska::MatroskaDecoder;
@@ -17,6 +18,7 @@ use super::pcm::PcmDecoder;
 use super::sacd::SacdDecoder;
 use super::tta::TtaDecoder;
 use super::wavpack::WavPackDecoder;
+#[cfg(feature = "wma")]
 use super::wma::WmaDecoder;
 use super::{AudioDecoder, DecoderOptions, ReadSeek, unsupported};
 use crate::analyser::read_audio_analysis_from;
@@ -33,6 +35,12 @@ use crate::source::format::{AudioFileFormat, AudioFormatResult};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::path::Path;
+
+/// Décodeurs fournis par le crate karbon-audio-lgpl (LGPL), désactivés à la compilation.
+#[cfg(not(feature = "dts"))]
+pub(crate) const DTS_DISABLED: &str = "Décodage DTS désactivé : feature `dts` de karbon-audio (crate karbon-audio-lgpl, LGPL)";
+#[cfg(not(feature = "wma"))]
+const WMA_DISABLED: &str = "Décodage WMA désactivé : feature `wma` de karbon-audio (crate karbon-audio-lgpl, LGPL)";
 
 pub fn open_audio_decoder(
     path: impl AsRef<Path>,
@@ -60,13 +68,20 @@ pub fn open_audio_decoder_from(
         (AudioFileFormat::Tta, AudioCodec::Tta) => Ok(Box::new(TtaDecoder::from_source(source)?)),
         (AudioFileFormat::SacdIso, AudioCodec::Dst | AudioCodec::Dsd) => Ok(Box::new(SacdDecoder::from_source(source)?)),
         (AudioFileFormat::Musepack, AudioCodec::Musepack) => Ok(Box::new(MusepackDecoder::from_source(source, options)?)),
+        #[cfg(feature = "dts")]
         (AudioFileFormat::Dts, AudioCodec::Dts) => Ok(Box::new(DtsDecoder::from_source(source, options)?)),
         // DTS-CD : flux DTS dans le chunk data d'un WAVE annoncé PCM 16 bits stéréo.
+        #[cfg(feature = "dts")]
         (AudioFileFormat::Wave, AudioCodec::Dts) => {
             let layout = read_wave_layout(&mut source)?;
             Ok(Box::new(DtsDecoder::from_range(source, layout.data_offset, layout.data_len)?))
         }
+        #[cfg(not(feature = "dts"))]
+        (AudioFileFormat::Dts | AudioFileFormat::Wave, AudioCodec::Dts) => Err(unsupported(DTS_DISABLED)),
+        #[cfg(feature = "wma")]
         (AudioFileFormat::Asf, AudioCodec::Wma) => Ok(Box::new(WmaDecoder::from_source(source, options)?)),
+        #[cfg(not(feature = "wma"))]
+        (_, AudioCodec::Wma) => Err(unsupported(WMA_DISABLED)),
         (AudioFileFormat::Flac, AudioCodec::Flac) => Ok(Box::new(FlacDecoder::from_source(source)?)),
         (AudioFileFormat::Wave, AudioCodec::Pcm | AudioCodec::G711Alaw | AudioCodec::G711Mulaw) => {
             let layout = read_wave_layout(&mut source)?;

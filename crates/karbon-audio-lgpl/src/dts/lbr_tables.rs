@@ -8,51 +8,54 @@
 //! Flottants : littéraux double du C arrondis en binaire32, comme à la compilation, puis
 //! écrits avec le plus court décimal donnant ce même binaire32.
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 /// Fréquences du sous-flux d'extension (tableau 9-3). Source : `ff_dca_sampling_freqs` (dca.c).
-pub(super) static SAMPLE_RATES: [u32; 16] = [
+pub static SAMPLE_RATES: [u32; 16] = [
     8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200, 176400, 352800, 12000, 24000, 48000,
     96000, 192000, 384000,
 ];
 
 /// FreqRange de chaque fréquence (tableau 9-4). Source : `ff_dca_freq_ranges` (dca.c).
-pub(super) static FREQ_RANGES: [u8; 16] = [0, 1, 2, 3, 4, 1, 2, 3, 4, 4, 0, 1, 2, 3, 4, 4];
+pub static FREQ_RANGES: [u8; 16] = [0, 1, 2, 3, 4, 1, 2, 3, 4, 4, 0, 1, 2, 3, 4, 4];
 
 /// Fréquence de fin des facteurs de la grille 3, par profil de résolution. Source : `ff_dca_avg_g3_freqs` (dcadata.c).
-pub(super) static AVG_G3_FREQS: [u16; 3] = [16000, 18000, 24000];
+pub static AVG_G3_FREQS: [u16; 3] = [16000, 18000, 24000];
 
 /// Base des écarts de fréquence tonale (code k : base k et k/4 bits de complément). Source : `ff_dca_fst_amp` (dcadata.c).
-pub(super) static FST_AMP: [u16; 44] = [
+pub static FST_AMP: [u16; 44] = [
     0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 108, 124, 156, 188, 220,
     252, 316, 380, 444, 508, 636, 764, 892, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092,
     5116, 6140, 7164,
 ];
 
 /// Bande des facteurs d'échelle tonals d'une fréquence. Source : `ff_dca_freq_to_sb` (dcadata.c).
-pub(super) static FREQ_TO_SB: [u8; 32] = [
+pub static FREQ_TO_SB: [u8; 32] = [
     0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
 ];
 
 /// Phase initiale des composantes tonales. Source : `ff_dca_ph0_shift` (dcadata.c).
-pub(super) static PH0_SHIFT: [i8; 8] = [-32, 96, -96, 32, 96, -32, 32, -96];
+pub static PH0_SHIFT: [i8; 8] = [-32, 96, -96, 32, 96, -32, 32, -96];
 
 /// Première sous-bande de chaque bande de la grille 1. Source : `ff_dca_grid_1_to_scf` (dcadata.c).
-pub(super) static GRID_1_TO_SCF: [u8; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 14, 19, 26];
+pub static GRID_1_TO_SCF: [u8; 11] = [0, 1, 2, 3, 4, 6, 7, 10, 14, 19, 26];
 
 /// Première sous-bande de chaque bande de la grille 2. Source : `ff_dca_grid_2_to_scf` (dcadata.c).
-pub(super) static GRID_2_TO_SCF: [u8; 3] = [4, 10, 18];
+pub static GRID_2_TO_SCF: [u8; 3] = [4, 10, 18];
 
 /// Bande de la grille 1 d'une sous-bande (clause 9.9.4). Source : `ff_dca_scf_to_grid_1` (dcadata.c).
-pub(super) static SCF_TO_GRID_1: [u8; 32] = [
+pub static SCF_TO_GRID_1: [u8; 32] = [
     0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10,
 ];
 
 /// Bande de la grille 2 d'une sous-bande. Source : `ff_dca_scf_to_grid_2` (dcadata.c).
-pub(super) static SCF_TO_GRID_2: [u8; 32] = [
+pub static SCF_TO_GRID_2: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
 ];
 
 /// Poids (/128) d'interpolation de la grille 1 (clause 9.9.4). Source : `ff_dca_grid_1_weights` (dcadata.c).
-pub(super) static GRID_1_WEIGHTS: [[u8; 32]; 12] = [
+pub static GRID_1_WEIGHTS: [[u8; 32]; 12] = [
     [
         128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
@@ -104,7 +107,7 @@ pub(super) static GRID_1_WEIGHTS: [[u8; 32]; 12] = [
 ];
 
 /// Ordre des niveaux de quantification des 8 premières sous-bandes. Source : `ff_dca_sb_reorder` (dcadata.c).
-pub(super) static SB_REORDER: [[u8; 8]; 8] = [
+pub static SB_REORDER: [[u8; 8]; 8] = [
     [0, 1, 2, 3, 4, 5, 6, 7],
     [1, 0, 2, 3, 4, 5, 6, 7],
     [3, 1, 0, 2, 4, 5, 6, 7],
@@ -116,16 +119,16 @@ pub(super) static SB_REORDER: [[u8; 8]; 8] = [
 ];
 
 /// Pas d'index ADPCM du LFE 16 bits (clause 9.9.7). Source : `ff_dca_lfe_delta_index_16` (dcadata.c).
-pub(super) static LFE_DELTA_INDEX_16: [i8; 8] = [-4, -3, -2, -1, 2, 4, 6, 8];
+pub static LFE_DELTA_INDEX_16: [i8; 8] = [-4, -3, -2, -1, 2, 4, 6, 8];
 
 /// Pas d'index ADPCM du LFE 24 bits (clause 9.9.7). Source : `ff_dca_lfe_delta_index_24` (dcadata.c).
-pub(super) static LFE_DELTA_INDEX_24: [i8; 32] = [
+pub static LFE_DELTA_INDEX_24: [i8; 32] = [
     -8, -8, -7, -7, -6, -6, -5, -5, -4, -4, -3, -3, -2, -2, -1, -1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
     6, 6, 7, 7, 8, 8,
 ];
 
 /// Cinq résidus ternaires dans un octet (2 bits par résidu). Source : `ff_dca_rsd_pack_5_in_8` (dcadata.c).
-pub(super) static RSD_PACK_5_IN_8: [u16; 256] = [
+pub static RSD_PACK_5_IN_8: [u16; 256] = [
     0, 256, 512, 64, 320, 576, 128, 384, 640, 16, 272, 528, 80, 336, 592, 144, 400, 656, 32, 288,
     544, 96, 352, 608, 160, 416, 672, 4, 260, 516, 68, 324, 580, 132, 388, 644, 20, 276, 532, 84,
     340, 596, 148, 404, 660, 36, 292, 548, 100, 356, 612, 164, 420, 676, 8, 264, 520, 72, 328, 584,
@@ -142,7 +145,7 @@ pub(super) static RSD_PACK_5_IN_8: [u16; 256] = [
 ];
 
 /// Trois résidus à 5 niveaux dans 7 bits. Source : `ff_dca_rsd_pack_3_in_7` (dcadata.c).
-pub(super) static RSD_PACK_3_IN_7: [[u8; 3]; 128] = [
+pub static RSD_PACK_3_IN_7: [[u8; 3]; 128] = [
     [0, 0, 0],
     [0, 0, 1],
     [0, 0, 2],
@@ -274,28 +277,28 @@ pub(super) static RSD_PACK_3_IN_7: [[u8; 3]; 128] = [
 ];
 
 /// Résidus à 2 niveaux, codage direct (clause 9.9.5). Source : `ff_dca_rsd_level_2a` (dcadata.c).
-pub(super) static RSD_LEVEL_2A: [f32; 2] = [-0.47, 0.47];
+pub static RSD_LEVEL_2A: [f32; 2] = [-0.47, 0.47];
 
 /// Résidus à 2 niveaux, codage avec zéros (clause 9.9.5). Source : `ff_dca_rsd_level_2b` (dcadata.c).
-pub(super) static RSD_LEVEL_2B: [f32; 2] = [-0.645, 0.645];
+pub static RSD_LEVEL_2B: [f32; 2] = [-0.645, 0.645];
 
 /// Résidus à 3 niveaux (clause 9.9.5). Source : `ff_dca_rsd_level_3` (dcadata.c).
-pub(super) static RSD_LEVEL_3: [f32; 3] = [-0.645, 0.0, 0.645];
+pub static RSD_LEVEL_3: [f32; 3] = [-0.645, 0.0, 0.645];
 
 /// Résidus à 5 niveaux (clause 9.9.5). Source : `ff_dca_rsd_level_5` (dcadata.c).
-pub(super) static RSD_LEVEL_5: [f32; 5] = [-0.875, -0.375, 0.0, 0.375, 0.875];
+pub static RSD_LEVEL_5: [f32; 5] = [-0.875, -0.375, 0.0, 0.375, 0.875];
 
 /// Résidus à 8 niveaux (clause 9.9.5). Source : `ff_dca_rsd_level_8` (dcadata.c).
-pub(super) static RSD_LEVEL_8: [f32; 8] = [-1.0, -0.625, -0.29166666, 0.0, 0.25, 0.5, 0.75, 1.0];
+pub static RSD_LEVEL_8: [f32; 8] = [-1.0, -0.625, -0.29166666, 0.0, 0.25, 0.5, 0.75, 1.0];
 
 /// Résidus à 16 niveaux (clause 9.9.5). Source : `ff_dca_rsd_level_16` (dcadata.c).
-pub(super) static RSD_LEVEL_16: [f32; 16] = [
+pub static RSD_LEVEL_16: [f32; 16] = [
     -1.3125, -1.1375, -0.9625, -0.7875, -0.6125, -0.4375, -0.2625, -0.0875, 0.0875, 0.2625, 0.4375,
     0.6125, 0.7875, 0.9625, 1.1375, 1.3125,
 ];
 
 /// Enveloppe de synthèse des ondes (clause 9.9.2). Source : `ff_dca_synth_env` (dcadata.c).
-pub(super) static SYNTH_ENV: [f32; 32] = [
+pub static SYNTH_ENV: [f32; 32] = [
     0.0024076367,
     0.00960736,
     0.021529833,
@@ -331,7 +334,7 @@ pub(super) static SYNTH_ENV: [f32; 32] = [
 ];
 
 /// Coefficients de correction des fonctions de base (clause 9.9.3). Source : `ff_dca_corr_cf` (dcadata.c).
-pub(super) static CORR_CF: [[f32; 11]; 32] = [
+pub static CORR_CF: [[f32; 11]; 32] = [
     [
         -0.01179, 0.04281, 0.46712, 0.46345, -3.94525, 3.94525, -0.46345, -0.46712, -0.04281,
         0.01179, -0.00299,
@@ -463,7 +466,7 @@ pub(super) static CORR_CF: [[f32; 11]; 32] = [
 ];
 
 /// Amplitude linéaire d'une amplitude quantifiée (rôle du tableau 9-41, à l'échelle de la référence ; non recoupée). Source : `ff_dca_quant_amp` (dcadata.c).
-pub(super) static QUANT_AMP: [f32; 57] = [
+pub static QUANT_AMP: [f32; 57] = [
     0.00048828125,
     0.0014648438,
     0.0023226703,
@@ -524,7 +527,7 @@ pub(super) static QUANT_AMP: [f32; 57] = [
 ];
 
 /// Coefficients de stéréo partielle. Source : `ff_dca_st_coeff` (dcadata.c).
-pub(super) static ST_COEFF: [f32; 34] = [
+pub static ST_COEFF: [f32; 34] = [
     26.908686, 26.908686, 13.454342, 6.7271714, 3.3635857, 1.6817929, 0.8408964, 0.5946035,
     0.4204482, 0.2973018, 0.2102241, 0.1486509, 0.1051121, 0.0743254, 0.052556, 0.0371627, 0.03125,
     0.026278, 0.0185814, 0.013139, 0.0092907, 0.0065695, 0.0046453, 0.0032848, 0.0023227,
@@ -532,7 +535,7 @@ pub(super) static ST_COEFF: [f32; 34] = [
 ];
 
 /// Fenêtre longue du banc de synthèse (rôle du tableau 9-51, échantillonnage de la référence ; non recoupée). Source : `ff_dca_long_window` (dcadata.c).
-pub(super) static LONG_WINDOW: [f32; 128] = [
+pub static LONG_WINDOW: [f32; 128] = [
     0.0,
     7.428824e-06,
     5.2802097e-05,
@@ -664,7 +667,7 @@ pub(super) static LONG_WINDOW: [f32; 128] = [
 ];
 
 /// Pas ADPCM du LFE 16 bits (clause 9.9.8). Source : `ff_dca_lfe_step_size_16` (dcadata.c).
-pub(super) static LFE_STEP_SIZE_16: [f32; 101] = [
+pub static LFE_STEP_SIZE_16: [f32; 101] = [
     0.00021362957,
     0.00024414808,
     0.00027466659,
@@ -769,7 +772,7 @@ pub(super) static LFE_STEP_SIZE_16: [f32; 101] = [
 ];
 
 /// Pas ADPCM du LFE 24 bits (clause 9.9.8). Source : `ff_dca_lfe_step_size_24` (dcadata.c).
-pub(super) static LFE_STEP_SIZE_24: [f32; 144] = [
+pub static LFE_STEP_SIZE_24: [f32; 144] = [
     3.5762791e-06,
     3.933907e-06,
     4.410744e-06,
@@ -917,7 +920,7 @@ pub(super) static LFE_STEP_SIZE_24: [f32; 144] = [
 ];
 
 /// Fenêtre courte, MDCT à 8 points et annulation du repliement du banc hybride. Source : `ff_dca_bank_coeff` (dcadata.c).
-pub(super) static BANK_COEFF: [f32; 10] = [
+pub static BANK_COEFF: [f32; 10] = [
     0.022810893,
     0.41799772,
     0.9084481,
@@ -931,7 +934,7 @@ pub(super) static BANK_COEFF: [f32; 10] = [
 ];
 
 /// Cellules biquadratiques de l'interpolation du LFE. Source : `ff_dca_lfe_iir` (dcadata.c).
-pub(super) static LFE_IIR: [[f32; 4]; 5] = [
+pub static LFE_IIR: [[f32; 4]; 5] = [
     [-0.98618466, 1.986126, 1.0, -1.984051],
     [-0.9888315, 1.9887193, 1.0, -1.9979848],
     [-0.99252087, 1.9923381, 1.0, -1.9990897],
@@ -943,7 +946,7 @@ pub(super) static LFE_IIR: [[f32; 4]; 5] = [
 /// (codes croissants, lus bit de poids faible d'abord). Source : `ff_dca_vlc_src_tables`
 /// (dcahuff.c), section LBR.
 /// `tnl_group[0]` : 37 codes, somme de Kraft 1.0.
-pub(super) static TNL_GRP_0: [(u8, u8); 37] = [
+pub static TNL_GRP_0: [(u8, u8); 37] = [
     (5, 3),
     (4, 3),
     (19, 8),
@@ -984,7 +987,7 @@ pub(super) static TNL_GRP_0: [(u8, u8); 37] = [
 ];
 
 /// `tnl_group[1]` : 34 codes, somme de Kraft 1.0.
-pub(super) static TNL_GRP_1: [(u8, u8); 34] = [
+pub static TNL_GRP_1: [(u8, u8); 34] = [
     (4, 4),
     (7, 4),
     (10, 4),
@@ -1022,7 +1025,7 @@ pub(super) static TNL_GRP_1: [(u8, u8); 34] = [
 ];
 
 /// `tnl_group[2]` : 31 codes, somme de Kraft 1.0.
-pub(super) static TNL_GRP_2: [(u8, u8); 31] = [
+pub static TNL_GRP_2: [(u8, u8); 31] = [
     (14, 7),
     (17, 7),
     (15, 7),
@@ -1057,7 +1060,7 @@ pub(super) static TNL_GRP_2: [(u8, u8); 31] = [
 ];
 
 /// `tnl_group[3]` : 28 codes, somme de Kraft 1.0.
-pub(super) static TNL_GRP_3: [(u8, u8); 28] = [
+pub static TNL_GRP_3: [(u8, u8); 28] = [
     (8, 6),
     (2, 6),
     (7, 6),
@@ -1089,7 +1092,7 @@ pub(super) static TNL_GRP_3: [(u8, u8); 28] = [
 ];
 
 /// `tnl_group[4]` : 23 codes, somme de Kraft 1.0.
-pub(super) static TNL_GRP_4: [(u8, u8); 23] = [
+pub static TNL_GRP_4: [(u8, u8); 23] = [
     (2, 2),
     (7, 7),
     (15, 8),
@@ -1116,7 +1119,7 @@ pub(super) static TNL_GRP_4: [(u8, u8); 23] = [
 ];
 
 /// `tnl_scf` : 20 codes, somme de Kraft 1.0.
-pub(super) static TNL_SCF: [(u8, u8); 20] = [
+pub static TNL_SCF: [(u8, u8); 20] = [
     (3, 3),
     (11, 6),
     (16, 9),
@@ -1140,10 +1143,10 @@ pub(super) static TNL_SCF: [(u8, u8); 20] = [
 ];
 
 /// `damp` : 7 codes, somme de Kraft 1.0.
-pub(super) static DAMP: [(u8, u8); 7] = [(2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (0, 6), (1, 1)];
+pub static DAMP: [(u8, u8); 7] = [(2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (0, 6), (1, 1)];
 
 /// `dph` : 9 codes, somme de Kraft 1.0.
-pub(super) static DPH: [(u8, u8); 9] = [
+pub static DPH: [(u8, u8); 9] = [
     (2, 2),
     (1, 2),
     (3, 4),
@@ -1156,7 +1159,7 @@ pub(super) static DPH: [(u8, u8); 9] = [
 ];
 
 /// `fst_rsd_amp` : 24 codes, somme de Kraft 1.0.
-pub(super) static FST_RSD_AMP: [(u8, u8); 24] = [
+pub static FST_RSD_AMP: [(u8, u8); 24] = [
     (12, 4),
     (17, 4),
     (1, 6),
@@ -1184,10 +1187,10 @@ pub(super) static FST_RSD_AMP: [(u8, u8); 24] = [
 ];
 
 /// `rsd_apprx` : 6 codes, somme de Kraft 1.0.
-pub(super) static RSD_APPRX: [(u8, u8); 6] = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (0, 5)];
+pub static RSD_APPRX: [(u8, u8); 6] = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (0, 5)];
 
 /// `rsd_amp` : 33 codes, somme de Kraft 1.0.
-pub(super) static RSD_AMP: [(u8, u8); 33] = [
+pub static RSD_AMP: [(u8, u8); 33] = [
     (2, 3),
     (1, 3),
     (5, 3),
@@ -1224,7 +1227,7 @@ pub(super) static RSD_AMP: [(u8, u8); 33] = [
 ];
 
 /// `avg_g3` : 18 codes, somme de Kraft 1.0.
-pub(super) static AVG_G3: [(u8, u8); 18] = [
+pub static AVG_G3: [(u8, u8); 18] = [
     (14, 4),
     (11, 6),
     (19, 7),
@@ -1246,7 +1249,7 @@ pub(super) static AVG_G3: [(u8, u8); 18] = [
 ];
 
 /// `st_grid` : 22 codes, somme de Kraft 1.0.
-pub(super) static ST_GRID: [(u8, u8); 22] = [
+pub static ST_GRID: [(u8, u8); 22] = [
     (4, 4),
     (3, 4),
     (8, 4),
@@ -1272,7 +1275,7 @@ pub(super) static ST_GRID: [(u8, u8); 22] = [
 ];
 
 /// `grid_2` : 20 codes, somme de Kraft 1.0.
-pub(super) static GRID_2: [(u8, u8); 20] = [
+pub static GRID_2: [(u8, u8); 20] = [
     (3, 2),
     (2, 2),
     (4, 3),
@@ -1296,7 +1299,7 @@ pub(super) static GRID_2: [(u8, u8); 20] = [
 ];
 
 /// `grid_3` : 13 codes, somme de Kraft 1.0.
-pub(super) static GRID_3: [(u8, u8); 13] = [
+pub static GRID_3: [(u8, u8); 13] = [
     (18, 3),
     (15, 4),
     (19, 5),
@@ -1313,7 +1316,7 @@ pub(super) static GRID_3: [(u8, u8); 13] = [
 ];
 
 /// `rsd` : 9 codes, somme de Kraft 1.0.
-pub(super) static RSD: [(u8, u8); 9] = [
+pub static RSD: [(u8, u8); 9] = [
     (1, 3),
     (5, 4),
     (6, 5),

@@ -22,7 +22,6 @@ mod aac_tns;
 mod raw_aac_decoder;
 pub use aac_config::{AudioSpecificConfig, ProgramConfig};
 pub use aac_decoder::AacDecoder;
-pub(crate) use aac_imdct::{DctBuffers, Imdct};
 pub use raw_aac_decoder::RawAacDecoder;
 
 #[cfg(test)]

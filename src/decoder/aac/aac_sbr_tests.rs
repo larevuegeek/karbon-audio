@@ -63,7 +63,12 @@ fn matches_conformance_references() {
         assert_eq!(frames * order.len(), reference.len(), "{stream}");
         let ours = (0..frames).flat_map(|n| order.iter().map(move |&plane| (plane, n))).map(|(plane, n)| f64::from(planes[plane][n]));
         let quality = snr(reference.iter().copied(), ours);
-        assert!(quality > 70.0, "{stream} : {quality:.1} dB");
+        // Sans la feature `aac-ps34`, les flux PS à 34 bandes ou avec IPD/OPD sont rendus par
+        // le PS de base (paramètres ramenés à 20 bandes, phases ignorées) : stéréo approchée,
+        // loin de la référence.
+        let extended = ["al_sbr_ps_04_new.mp4", "al_sbr_ps_06_new.mp4"].contains(&stream);
+        let minimum = if cfg!(feature = "aac-ps34") || !extended { 70.0 } else { 10.0 };
+        assert!(quality > minimum, "{stream} : {quality:.1} dB");
     }
 }
 

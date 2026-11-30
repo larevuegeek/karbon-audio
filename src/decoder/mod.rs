@@ -10,6 +10,7 @@ pub(crate) mod alac;
 pub(crate) mod bit_reader;
 pub(crate) mod dsd;
 pub(crate) mod dst;
+#[cfg(feature = "dts")]
 pub(crate) mod dts;
 pub(crate) mod flac;
 pub(crate) mod lsb_bit_reader;
@@ -26,6 +27,7 @@ pub(crate) mod speex;
 pub(crate) mod tta;
 pub(crate) mod vorbis;
 pub(crate) mod wavpack;
+#[cfg(feature = "wma")]
 pub(crate) mod wma;
 pub use audio_decoder::*;
 pub use audio_decoder_factory::{open_audio_decoder, open_audio_decoder_from};

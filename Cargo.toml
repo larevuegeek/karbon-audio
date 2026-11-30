@@ -4,8 +4,9 @@ version = "0.1.0"
 description = "Pure Rust audio engine: decoding, bit-perfect playback and transcoding, with zero codec dependencies."
 authors = ["LaRevueGeeK <contact@rustmusic.dev>"]
 edition = "2024"
-# Licence à décider avant publication (voir README) : les tables reprises des données de
-# FFmpeg (LGPL 2.1+) imposent une licence compatible tant qu'elles ne sont pas régénérées.
+rust-version = "1.95"
+# Le code repris de FFmpeg (WMA, tables DTS et PS 34 bandes) est dans karbon-audio-lgpl.
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/larevuegeek/karbon-audio"
 readme = "README.md"
 keywords = ["audio", "decoder", "flac", "dsd", "bit-perfect"]
@@ -14,7 +15,7 @@ exclude = ["tests/audio-corpus/files/", "tests/audio-corpus/references/", "logs/
 
 [features]
 # Sonde et décodage sont toujours compilés ; le reste est optionnel.
-default = ["transcode", "output", "player"]
+default = ["transcode", "output", "player", "wma", "dts", "aac-ps34"]
 # Transcodage en flux : encodeurs FLAC/WAVE, rééchantillonneur, DSD → PCM.
 transcode = []
 # Sortie carte son : WASAPI, ALSA (chargée à l'exécution), CoreAudio, DoP.
@@ -26,8 +27,16 @@ compare-symphonia = ["dep:symphonia", "dep:windows-sys"]
 # Types publics sérialisables (état du lecteur, événements, file, tags, métadonnées) :
 # JSON direct dans une API web.
 serde = ["dep:serde"]
+# Codecs dont le code ou des tables viennent de FFmpeg, fournis par le crate
+# karbon-audio-lgpl (LGPL 2.1 ou ultérieure). Sans eux, karbon-audio est entièrement sous
+# MIT OR Apache-2.0 : WMA et DTS sont alors refusés (`Unsupported`), et la stéréo
+# paramétrique AAC se limite au PS de base (un flux à 34 bandes sort en mono).
+wma = ["dep:karbon-audio-lgpl", "karbon-audio-lgpl/wma"]
+dts = ["dep:karbon-audio-lgpl", "karbon-audio-lgpl/dts"]
+aac-ps34 = ["dep:karbon-audio-lgpl", "karbon-audio-lgpl/aac-ps34"]
 
 [dependencies]
+karbon-audio-lgpl = { version = "0.1.0", path = "crates/karbon-audio-lgpl", optional = true }
 serde = { version = "1.0", optional = true, features = ["derive"] }
 symphonia = { version = "0.6.1", optional = true, default-features = false, features = ["flac", "mpa", "wav", "aiff", "ogg", "isomp4", "all-meta", "aac", "alac", "pcm", "vorbis"] }
 
@@ -44,6 +53,14 @@ windows-sys = { version = "0.61.2", optional = true, features = [
 [dev-dependencies]
 serde_json = "1.0.150"
 sha2 = "0.11.0"
+
+[workspace]
+members = ["crates/karbon-audio-lgpl"]
+
+[[example]]
+# Lecteur et flux HTTP : demande le lecteur.
+name = "integration"
+required-features = ["player"]
 
 [[bin]]
 # Outil en ligne de commande : lecture, transcodage, sonde, bancs.

@@ -1,5 +1,6 @@
 //! Décodeur d'un fichier ASF/WMA : objets média du lecteur de conteneur découpés en paquets
-//! de `block_align` octets, décodés par la variante WMA du flux.
+//! de `block_align` octets, décodés par la variante WMA du flux. Les décodeurs de paquets sont
+//! dans le crate `karbon-audio-lgpl` (feature `wma`) ; ce module fait le lien.
 //!
 //! Comme FFmpeg (référence de fait), le retard du décodeur (`delay`) est retiré au début du
 //! flux et les échantillons retenus sont rendus en fin de flux.
@@ -9,12 +10,44 @@
 //! `reset`, un décodeur ne perd que des trames de tête : la position d'un bloc est donc la fin
 //! de son paquet moins sa longueur. Sans comptage possible, le déplacement repart du début.
 
-use super::wma_packet_decoder::{WmaPacketDecoder, make_wma_decoder};
 use crate::decoder::{
-    AudioBlock, AudioDecoder, AudioPlanes, AudioSpec, DecoderOptions, ReadSeek, unsupported,
+    AudioBlock, AudioDecoder, AudioPlanes, AudioSpec, DecoderOptions, ReadSeek, SampleFormat,
 };
 use crate::source::format::asf::{AsfAudioStream, AsfReader};
+use karbon_audio_lgpl::audio as lgpl;
+use karbon_audio_lgpl::wma::{WmaPacketDecoder, WmaStream, make_wma_decoder};
 use std::io;
+
+/// Paramètres du flux pour les décodeurs de karbon-audio-lgpl.
+pub(crate) fn wma_stream(stream: &AsfAudioStream) -> WmaStream {
+    WmaStream {
+        format_tag: stream.format_tag,
+        channels: stream.channels,
+        sample_rate: stream.sample_rate,
+        bytes_per_second: stream.bytes_per_second,
+        block_align: stream.block_align,
+        bits_per_sample: stream.bits_per_sample,
+        extra: stream.extra.clone(),
+    }
+}
+
+fn audio_spec(spec: lgpl::AudioSpec) -> AudioSpec {
+    AudioSpec {
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        format: match spec.format {
+            lgpl::SampleFormat::Int { bits } => SampleFormat::Int { bits },
+            lgpl::SampleFormat::Float => SampleFormat::Float,
+        },
+    }
+}
+
+fn audio_planes(planes: lgpl::AudioPlanes<'_>) -> AudioPlanes<'_> {
+    match planes {
+        lgpl::AudioPlanes::Int(planes) => AudioPlanes::Int(planes),
+        lgpl::AudioPlanes::Float(planes) => AudioPlanes::Float(planes),
+    }
+}
 
 /// Positions des paquets en décodage continu (échantillons bruts, retard compris).
 struct SeekIndex {
@@ -32,7 +65,7 @@ impl SeekIndex {
 
 pub struct WmaDecoder {
     reader: AsfReader,
-    stream: AsfAudioStream,
+    stream: WmaStream,
     decoder: Box<dyn WmaPacketDecoder>,
     spec: AudioSpec,
     block_align: usize,
@@ -63,9 +96,9 @@ impl WmaDecoder {
 
     pub fn from_source(source: Box<dyn ReadSeek>, _options: DecoderOptions) -> io::Result<Self> {
         let reader = AsfReader::open(source)?;
-        let stream = reader.header().audio.clone();
+        let stream = wma_stream(&reader.header().audio);
         let decoder = make_wma_decoder(&stream)?;
-        let spec = decoder.spec();
+        let spec = audio_spec(decoder.spec());
         let channels = usize::from(spec.channels);
         let header = reader.header();
         // Durée annoncée (préchargement retiré), arrondie à la trame ; exacte après indexation.
@@ -236,19 +269,18 @@ impl WmaDecoder {
             return Ok(Some(AudioBlock {
                 spec: self.spec,
                 frames,
-                planes,
+                planes: audio_planes(planes),
             }));
         }
         let planes = match planes {
-            AudioPlanes::Int(planes) => {
+            lgpl::AudioPlanes::Int(planes) => {
                 copy_planes(planes, &mut self.trimmed_int, from, frames);
                 AudioPlanes::Int(&self.trimmed_int)
             }
-            AudioPlanes::Float(planes) => {
+            lgpl::AudioPlanes::Float(planes) => {
                 copy_planes(planes, &mut self.trimmed_float, from, frames);
                 AudioPlanes::Float(&self.trimmed_float)
             }
-            AudioPlanes::Dsd(_) => return Err(unsupported("DSD dans ASF")),
         };
         Ok(Some(AudioBlock {
             spec: self.spec,

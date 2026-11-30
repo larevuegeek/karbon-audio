@@ -8,7 +8,7 @@ AMR (Adaptive Multi-Rate) est le codec de parole de la téléphonie mobile, norm
 
 Les deux sont des codecs CELP en virgule fixe, normalisés au bit près : la norme fournit le code C de référence et ses vecteurs de test.
 
-Les décodeurs du moteur sont un portage d'**opencore-amr 0.1.6**, le décodeur d'Android, sous licence Apache 2.0. Ses parties issues du code de référence 3GPP sont redistribuées avec l'autorisation du 3GPP. Les mentions sont dans [`NOTICE`](../../NOTICE), le texte de la licence dans [`licenses/Apache-2.0.txt`](../../licenses/Apache-2.0.txt).
+Les décodeurs du moteur sont un portage d'**opencore-amr 0.1.6**, le décodeur d'Android, sous licence Apache 2.0. Ses parties issues du code de référence 3GPP sont redistribuées avec l'autorisation du 3GPP. Les mentions sont dans [`NOTICE`](../../NOTICE), le texte de la licence dans [`LICENSE-APACHE`](../../LICENSE-APACHE).
 
 ## Les deux variantes
 

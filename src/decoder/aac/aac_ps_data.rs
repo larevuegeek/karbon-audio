@@ -3,10 +3,9 @@
 //! fréquence ou de temps. Une erreur désactive le PS jusqu'au prochain en-tête, comme la
 //! référence (FFmpeg).
 
-use super::aac_ps_tables::{
-    HUFF_ICC_DF, HUFF_ICC_DT, HUFF_IID_DF0, HUFF_IID_DF1, HUFF_IID_DT0, HUFF_IID_DT1, HUFF_IPD_DF,
-    HUFF_IPD_DT, HUFF_OPD_DF, HUFF_OPD_DT,
-};
+use super::aac_ps_tables::{HUFF_ICC_DF, HUFF_ICC_DT, HUFF_IID_DF0, HUFF_IID_DF1, HUFF_IID_DT0, HUFF_IID_DT1};
+#[cfg(feature = "aac-ps34")]
+use super::aac_ps_tables::{HUFF_IPD_DF, HUFF_IPD_DT, HUFF_OPD_DF, HUFF_OPD_DT};
 use super::aac_sbr_data::huffman;
 use crate::decoder::bit_reader::BitReader;
 
@@ -183,6 +182,9 @@ impl PsData {
                     count += i64::from(reader.read_bits(8)?);
                 }
                 count *= 8;
+                // Sans la feature `aac-ps34`, l'extension IPD/OPD est sautée comme le fait un
+                // décodeur PS de base.
+                #[cfg(feature = "aac-ps34")]
                 while count > 7 {
                     let id = reader.read_bits(2)?;
                     let start = reader.position();
@@ -199,7 +201,10 @@ impl PsData {
             self.fix_envelopes()?;
             self.is34bands_old = self.is34bands;
             if self.enable_iid || self.enable_icc {
-                self.is34bands = (self.enable_iid && self.nr_iid_par == 34) || (self.enable_icc && self.nr_icc_par == 34);
+                // Sans la feature `aac-ps34`, des paramètres à 34 bandes sont ramenés à 20
+                // bandes (`remap`), comme le prévoit la norme pour le PS de base.
+                self.is34bands = cfg!(feature = "aac-ps34")
+                    && ((self.enable_iid && self.nr_iid_par == 34) || (self.enable_icc && self.nr_icc_par == 34));
             }
             if !self.enable_ipdopd {
                 self.ipd_par = [[0; PS_MAX_BANDS]; PS_MAX_ENVELOPES];
@@ -211,6 +216,7 @@ impl PsData {
     }
 
     /// Extension IPD/OPD (identifiant 0).
+    #[cfg(feature = "aac-ps34")]
     fn read_extension(&mut self, reader: &mut BitReader<'_>) -> Result<(), Invalid> {
         self.enable_ipdopd = reader.read_bit()?;
         if self.enable_ipdopd {
@@ -227,6 +233,7 @@ impl PsData {
         Ok(())
     }
 
+    #[cfg(feature = "aac-ps34")]
     fn read_opd(&mut self, reader: &mut BitReader<'_>, tree: &[[i8; 2]], e: usize, time: bool) -> Result<(), Invalid> {
         // Les OPD partagent la lecture des IPD : échange temporaire des tables.
         std::mem::swap(&mut self.ipd_par, &mut self.opd_par);

@@ -11,10 +11,10 @@
 //! FFmpeg, jusqu'à son automate de paquets (sans préfixe de longueur, une trame n'est décodée
 //! qu'une fois complétée par le paquet suivant) et à ses arithmétiques entières modulo 2^32.
 
-use crate::decoder::{
+use crate::audio::{
     AudioBlock, AudioPlanes, AudioSpec, PacketDecoder, SampleFormat, invalid_data, unsupported,
 };
-use crate::source::format::asf::AsfAudioStream;
+use super::WmaStream;
 use std::io;
 
 const MAX_CHANNELS: usize = 8;
@@ -221,7 +221,7 @@ pub(crate) struct WmaLosslessDecoder {
 }
 
 impl WmaLosslessDecoder {
-    pub(crate) fn new(stream: &AsfAudioStream) -> io::Result<Self> {
+    pub(crate) fn new(stream: &WmaStream) -> io::Result<Self> {
         let block_align = usize::from(stream.block_align);
         if block_align == 0 {
             return Err(invalid_data("Taille de paquet WMA Lossless nulle"));

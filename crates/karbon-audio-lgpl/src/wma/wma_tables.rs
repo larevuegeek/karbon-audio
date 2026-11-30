@@ -3,6 +3,9 @@
 //! ultérieure) : elles ne sont publiées nulle part ailleurs, sauf la table des écarts
 //! d'exposants, normative AAC (ISO/IEC 14496-3, tableau 4.A.1).
 
+// Valeurs de référence recopiées telles quelles.
+#![allow(clippy::approx_constant, clippy::excessive_precision)]
+
 /// Fréquences critiques (Hz) des bandes d'exposants WMA v1.
 #[rustfmt::skip]
 pub(super) const CRITICAL_FREQUENCIES: [u16; 25] = [
