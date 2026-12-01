@@ -100,7 +100,7 @@ En mode `StreamFormat::Auto` (défaut), le fichier est envoyé **tel quel** quan
 
 **Limites.** `max_sample_rate` et `max_bits` imposent le transcodage au-delà des valeurs données. Le rééchantillonnage vise la plus haute fréquence de la même famille : 176,4 kHz donne 88,2 kHz sous une limite de 96 kHz.
 
-**Reprise en cours de piste.** `start_seconds` fait partir le flux transcodé de cette position ; la durée annoncée dans l'en-tête FLAC est alors celle qui reste.
+**Reprise en cours de piste.** `start_seconds` fait partir le flux transcodé de cette position ; la durée annoncée dans l'en-tête FLAC est alors celle qui reste. C'est ce qu'il faut pour le saut temporel DLNA d'un flux converti (taille inconnue, pas de saut à l'octet) : annoncer `DLNA.ORG_OP=10`, lire l'en-tête de requête `TimeSeekRange.dlna.org: npt=<début>-`, ouvrir le flux avec `start_seconds = début` et répondre `TimeSeekRange.dlna.org: npt=<début>-<fin>/<durée>`.
 
 **Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD. `Flac` et `Wav` transcodent toujours.
 
@@ -113,6 +113,15 @@ let stream = open_stream_for(&track, &StreamOptions::default(), &app)?;  // un D
 ```
 
 Noms reconnus : `flac`, `wav`, `aiff`, `mp3`, `aac` (`m4a`), `alac`, `vorbis` (`ogg`), `opus`, `dsd` (`dsf`, `dff`), `wavpack`, `ape`, `wma`, et leurs types MIME. `audio/L16` (PCM brut) n'est pas du WAVE. `*` ou `audio/*` : tout.
+
+**Multicanal.** Sans limite annoncée, le multicanal passe tel quel ou transcodé avec tous ses canaux (seul l'AAC est toujours réduit en stéréo). C'est le cas d'un navigateur (`ClientFormats::browser()`) : il lit le FLAC 5.1 et le réduit lui-même pour des haut-parleurs stéréo. Un client qui n'accepte que la stéréo le dit : `stereo`, `mono` ou `channels=N` dans la liste d'une application, paramètre `channels=N` d'un type MIME UPnP (`audio/L16;rate=44100;channels=2`, la limite la plus large l'emporte), ou `with_max_channels(Some(2))`. Un fichier qui a plus de canaux n'est alors **jamais servi tel quel** en `Auto` : il est transcodé et réduit en stéréo selon ITU-R BS.775 (LFE écarté, centre et ambiances à −3 dB, normalisé sans écrêtage ; 6.1 et 7.1 compris), ou en mono pour une limite d'un canal. La limite vaut aussi pour `Flac`, `Wav` et `Aac` imposés ; `Original` envoie toujours le fichier tel quel. Un DSD multicanal (zone multicanal d'un SACD) est converti en PCM avant la réduction. La réduction existe aussi en décodeur : `dsp::DownmixedDecoder`.
+
+```rust
+// Lecteur réseau dont on ne sait rien des canaux : un flux converti reste en stéréo.
+let renderer = ClientFormats::any().with_max_channels(Some(2));
+let options = StreamOptions { format: StreamFormat::Flac, ..StreamOptions::default() };
+let stream = open_stream_for(&track, &options, &renderer)?;   // 5.1 → FLAC stéréo
+```
 
 **Égaliseur.** `equalizer: Some(réglages)` égalise le flux (voir plus bas) ; des réglages actifs imposent le transcodage en `Auto`. Ici, un DSD est converti en PCM avant d'être égalisé, puisqu'il est de toute façon transcodé.
 

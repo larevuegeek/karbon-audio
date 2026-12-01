@@ -2,11 +2,13 @@
 //! lire, transcodé en FLAC (ou WAVE) sinon, ou en AAC à débit choisi (réseau mobile). Le flux est un `Read + Send` avec son type
 //! MIME et, pour un fichier servi tel quel, sa taille (requêtes `Range` possibles).
 //! L'égaliseur peut être appliqué au flux transcodé (le DSD est alors converti en PCM avant).
+//! Un client qui borne les canaux ([`ClientFormats::max_channels`]) ne reçoit jamais plus :
+//! le multicanal est transcodé et réduit en stéréo (ITU-R BS.775), ou en mono.
 
 use crate::analyser::read_audio_analysis_from;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_track};
 use crate::encoder::aac::supported_sample_rate;
-use crate::dsp::{EqualizedDecoder, EqualizerSettings};
+use crate::dsp::{DownmixedDecoder, EqualizedDecoder, EqualizerSettings};
 use crate::library::TrackRef;
 use crate::source::codec::AudioCodec;
 use crate::source::format::{AudioFileFormat, AudioFormatResult};
@@ -123,7 +125,8 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
 /// Comme [`open_stream`], pour un client qui a dit ce qu'il décode : en `Auto`, le
 /// fichier part tel quel s'il le lit, sinon transcodé dans le meilleur format qu'il
 /// accepte ([`ClientFormats::transcode_target`] : FLAC, WAVE, puis AAC). Aucun format
-/// commun : `ErrorKind::Unsupported`.
+/// commun : `ErrorKind::Unsupported`. Plus de canaux que le client n'en accepte : réduit
+/// en stéréo (en mono pour une limite d'un canal), quel que soit le format transcodé.
 pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, client: &ClientFormats) -> io::Result<AudioStream> {
     let TrackRef { path, track } = track.into();
     let mut file = File::open(&path)?;
@@ -145,6 +148,8 @@ pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, clie
     let spec = decoder.spec();
     let duration = |frames: Option<u64>, rate: u32| frames.filter(|_| rate > 0).map(|frames| frames as f64 / f64::from(rate));
 
+    // Canaux de sortie quand la source en a plus que le client n'en accepte.
+    let fold_to = client.max_channels().filter(|&max| spec.channels > max).map(|max| max.min(2));
     let original = match options.format {
         StreamFormat::Original => true,
         StreamFormat::Auto => {
@@ -184,12 +189,17 @@ pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, clie
     } else {
         target_rate(spec, options.max_sample_rate)
     };
+    if (equalizer.is_some() || fold_to.is_some()) && spec.format == SampleFormat::Dsd {
+        // Le DSD est converti ici plutôt que dans le transcodeur : égaliseur et réduction
+        // de canaux agissent sur du PCM.
+        decoder = Box::new(DsdPcmDecoder::new(decoder, rate.unwrap_or(dsd_pcm_rate(spec)))?);
+        rate = None;
+    }
+    if let Some(channels) = fold_to {
+        // Avant l'égaliseur : deux canaux à filtrer au lieu de six.
+        decoder = Box::new(DownmixedDecoder::new(decoder, channels)?);
+    }
     if let Some(settings) = equalizer {
-        if spec.format == SampleFormat::Dsd {
-            // Le DSD est converti ici plutôt que dans le transcodeur : l'égaliseur agit sur du PCM.
-            decoder = Box::new(DsdPcmDecoder::new(decoder, rate.unwrap_or(dsd_pcm_rate(spec)))?);
-            rate = None;
-        }
         decoder = Box::new(EqualizedDecoder::new(decoder, settings)?);
     }
     let container = match target {

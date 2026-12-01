@@ -3,8 +3,9 @@
 //! Pour une sortie qui n'accepte que deux canaux (SACD multicanal, FLAC 5.1 sur
 //! un DAC stéréo). Canaux dans l'ordre WAVE : avant gauche, avant droit, centre,
 //! LFE, arrière gauche, arrière droit (le LFE est écarté, comme le recommande
-//! BS.775). Les coefficients sont normalisés pour qu'un signal plein sur tous
-//! les canaux n'écrête pas.
+//! BS.775) ; en 6.1, arrière centre puis côtés ; en 7.1, arrières puis côtés,
+//! les uns et les autres traités en canaux d'ambiance. Les coefficients sont
+//! normalisés pour qu'un signal plein sur tous les canaux n'écrête pas.
 
 /// Atténuation du centre et des arrières : −3 dB.
 const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -18,6 +19,8 @@ enum Role {
     Lfe,
     LeftSurround,
     RightSurround,
+    /// Arrière centre (6.1) : moitié à gauche, moitié à droite.
+    BackCenter,
 }
 
 fn layout(channels: usize) -> &'static [Role] {
@@ -26,6 +29,8 @@ fn layout(channels: usize) -> &'static [Role] {
         3 => &[Left, Right, Center],
         4 => &[Left, Right, LeftSurround, RightSurround],
         5 => &[Left, Right, Center, LeftSurround, RightSurround],
+        7 => &[Left, Right, Center, Lfe, BackCenter, LeftSurround, RightSurround],
+        8 => &[Left, Right, Center, Lfe, LeftSurround, RightSurround, LeftSurround, RightSurround],
         _ => &[Left, Right, Center, Lfe, LeftSurround, RightSurround],
     }
 }
@@ -40,6 +45,7 @@ pub fn stereo_coefficients(channels: usize) -> Vec<(f32, f32)> {
             Some(Role::Center) => (SIDE, SIDE),
             Some(Role::LeftSurround) => (SIDE, 0.0),
             Some(Role::RightSurround) => (0.0, SIDE),
+            Some(Role::BackCenter) => (0.5, 0.5),
             Some(Role::Lfe) | None => (0.0, 0.0),
         })
         .collect();

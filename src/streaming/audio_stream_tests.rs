@@ -268,3 +268,76 @@ fn finer_dsd_keeps_a_higher_pcm_rate() {
     assert_eq!(target_rate(dsd(5_644_800), None), Some(176_400));
     assert_eq!(target_rate(dsd(11_289_600), Some(96_000)), Some(88_200));
 }
+
+/// WAVE 5.1 en 16 bits.
+fn surround_wav(path: &Path, frames: i32) {
+    let planes: Vec<Vec<i32>> = (0..6).map(|channel| (0..frames).map(|n| ((n * (channel + 3) * 37) % 20_000) - 10_000).collect()).collect();
+    let slices: Vec<&[i32]> = planes.iter().map(Vec::as_slice).collect();
+    let mut data = Vec::new();
+    write_wav_int(&slices, 16, &mut data);
+    let mut file = wav_header(48_000, 6, WavSampleFormat::Int { bits: 16 }, Some(data.len() as u64));
+    file.extend(data);
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn a_stereo_client_gets_multichannel_folded_down() {
+    let directory = TempDir::new("fold");
+    let path = directory.0.join("a.wav");
+    surround_wav(&path, 4_800);
+
+    // Navigateur (sans limite) : le 5.1 part tel quel, comme avant.
+    let stream = open_stream(&path, &StreamOptions::default()).unwrap();
+    assert!(!stream.is_transcoded());
+    assert_eq!(stream.spec().channels, 6);
+
+    // Client stéréo qui lit le WAVE : jamais tel quel, transcodé et réduit.
+    let client = ClientFormats::parse("wav,flac,stereo");
+    let stream = open_stream_for(&path, &StreamOptions::default(), &client).unwrap();
+    assert!(stream.is_transcoded());
+    assert_eq!((stream.mime_type(), stream.spec().channels, stream.spec().format), ("audio/flac", 2, SampleFormat::Int { bits: 16 }));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!((spec.channels, planes[0].len()), (2, 4_800));
+    assert!(planes[0].iter().any(|&sample| sample != 0));
+
+    // Format imposé (lecteur réseau) : la limite vaut aussi, en WAVE comme en AAC.
+    let renderer = ClientFormats::any().with_max_channels(Some(2));
+    for format in [StreamFormat::Wav, StreamFormat::Flac, StreamFormat::Aac] {
+        let options = StreamOptions { format, ..StreamOptions::default() };
+        let stream = open_stream_for(&path, &options, &renderer).unwrap();
+        assert_eq!(stream.spec().channels, 2, "{format:?}");
+        let decoder = open_audio_decoder_from(Box::new(Cursor::new(read_all(stream))), DecoderOptions::default()).unwrap();
+        assert_eq!(decoder.spec().channels, 2, "{format:?}");
+    }
+
+    // Limite d'un canal : mono ; reprise en cours de piste comprise.
+    let mono = ClientFormats::parse("flac,mono");
+    let options = StreamOptions { start_seconds: 0.05, ..StreamOptions::default() };
+    let stream = open_stream_for(&path, &options, &mono).unwrap();
+    assert_eq!(stream.duration_seconds(), Some(0.05));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!((spec.channels, planes[0].len()), (1, 2_400));
+}
+
+#[test]
+fn a_multichannel_sacd_area_is_folded_for_a_stereo_client() {
+    use crate::decoder::dst::dst_test_encoder::dst_test_signal;
+    use crate::decoder::sacd::tests::{FRAME_BYTES, disc_image};
+    let directory = TempDir::new("sacd-fold");
+    let path = directory.0.join("disque.iso");
+    let stereo = dst_test_signal(2, 6 * FRAME_BYTES, 2);
+    let surround = dst_test_signal(6, 6 * FRAME_BYTES, 5);
+    std::fs::write(&path, disc_image(&[(&stereo, false), (&surround, false)])).unwrap();
+    let track = TrackRef::new(&path, "multichannel/1".parse().unwrap());
+
+    let stream = open_stream(track.clone(), &StreamOptions::default()).unwrap();
+    assert_eq!(stream.spec().channels, 6, "navigateur : multicanal gardé");
+
+    let client = ClientFormats::any().with_max_channels(Some(2));
+    let options = StreamOptions { format: StreamFormat::Flac, ..StreamOptions::default() };
+    let stream = open_stream_for(track, &options, &client).unwrap();
+    assert_eq!((stream.spec().channels, stream.spec().sample_rate), (2, 88_200));
+    let (spec, planes) = decode(read_all(stream));
+    assert_eq!((spec.channels, spec.sample_rate, spec.format), (2, 88_200, SampleFormat::Int { bits: 24 }));
+    assert!((planes[0].len() as i64 - 3_528).abs() < 64, "{} trames", planes[0].len());
+}
