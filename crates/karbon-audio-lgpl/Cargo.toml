@@ -1,6 +1,6 @@
 [package]
 name = "karbon-audio-lgpl"
-version = "0.2.0"
+version = "0.2.1"
 description = "LGPL parts of karbon-audio derived from FFmpeg: WMA decoders and DTS / AAC PS tables."
 authors = ["LaRevueGeeK <contact@rustmusic.dev>"]
 edition = "2024"
