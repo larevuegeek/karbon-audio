@@ -115,7 +115,8 @@ impl BlockDecoder {
                     if count > self.passes.len() {
                         return Err(invalid_data("Poids de décorrélation WavPack en trop"));
                     }
-                    let last = self.passes.len() - 1;
+                    // Aucune passe (bloc de poids vide) : rien à pondérer.
+                    let Some(last) = self.passes.len().checked_sub(1) else { continue };
                     let step = if stereo_in { 2 } else { 1 };
                     for (index, bytes) in content.chunks_exact(step).take(count).enumerate() {
                         let pass = &mut self.passes[last - index];

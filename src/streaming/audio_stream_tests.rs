@@ -258,3 +258,13 @@ fn aac_folds_multichannel_down_to_stereo() {
     let decoder = open_audio_decoder_from(Box::new(Cursor::new(read_all(stream))), DecoderOptions::default()).unwrap();
     assert_eq!(decoder.spec().channels, 2);
 }
+
+#[test]
+fn finer_dsd_keeps_a_higher_pcm_rate() {
+    use super::audio_stream::target_rate;
+    use crate::decoder::AudioSpec;
+    let dsd = |rate| AudioSpec { sample_rate: rate, channels: 2, format: SampleFormat::Dsd };
+    assert_eq!(target_rate(dsd(2_822_400), None), Some(88_200));
+    assert_eq!(target_rate(dsd(5_644_800), None), Some(176_400));
+    assert_eq!(target_rate(dsd(11_289_600), Some(96_000)), Some(88_200));
+}

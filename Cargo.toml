@@ -1,6 +1,6 @@
 [package]
 name = "karbon-audio"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure Rust audio engine: decoding, bit-perfect playback and transcoding, with zero codec dependencies."
 authors = ["LaRevueGeeK <contact@rustmusic.dev>"]
 edition = "2024"

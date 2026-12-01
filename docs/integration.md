@@ -104,9 +104,19 @@ En mode `StreamFormat::Auto` (défaut), le fichier est envoyé **tel quel** quan
 
 **Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD. `Flac` et `Wav` transcodent toujours.
 
+**Ce que le client sait lire : `open_stream_for`.** `open_stream` suit la règle d'un navigateur. Une application ou un lecteur réseau qui annonce ses formats passe par `open_stream_for(track, &options, &ClientFormats)` : en `Auto`, le fichier part tel quel s'il le lit, sinon transcodé dans le meilleur format qu'il accepte, FLAC, puis WAVE, puis AAC. Aucun format commun : erreur `ErrorKind::Unsupported`.
+
+```rust
+let app = ClientFormats::parse("flac, alac, dsd");         // noms courts
+let renderer = ClientFormats::from_words(["audio/x-flac", "audio/mpeg"]); // types MIME (UPnP)
+let stream = open_stream_for(&track, &StreamOptions::default(), &app)?;  // un DSF part tel quel
+```
+
+Noms reconnus : `flac`, `wav`, `aiff`, `mp3`, `aac` (`m4a`), `alac`, `vorbis` (`ogg`), `opus`, `dsd` (`dsf`, `dff`), `wavpack`, `ape`, `wma`, et leurs types MIME. `audio/L16` (PCM brut) n'est pas du WAVE. `*` ou `audio/*` : tout.
+
 **Égaliseur.** `equalizer: Some(réglages)` égalise le flux (voir plus bas) ; des réglages actifs imposent le transcodage en `Auto`. Ici, un DSD est converti en PCM avant d'être égalisé, puisqu'il est de toute façon transcodé.
 
-**Contenu du transcodage.** Un DSD sort en FLAC 88,2 kHz 24 bits. Sans changement de fréquence ni de profondeur, les échantillons entiers passent intacts : le transcodage est bit-perfect.
+**Contenu du transcodage.** Un DSD64 sort en FLAC 88,2 kHz 24 bits, un DSD128 ou plus en 176,4 kHz. Sans changement de fréquence ni de profondeur, les échantillons entiers passent intacts : le transcodage est bit-perfect.
 
 Avec axum, la lecture (bloquante) se fait dans un thread de `spawn_blocking` qui pousse des morceaux vers le corps de la réponse :
 

@@ -11,6 +11,7 @@ use crate::library::TrackRef;
 use crate::source::codec::AudioCodec;
 use crate::source::format::{AudioFileFormat, AudioFormatResult};
 use crate::source::mime_type;
+use super::ClientFormats;
 use crate::transcoder::{DsdPcmDecoder, TranscodeContainer, TranscodeOptions, Transcoder};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -116,6 +117,14 @@ impl Read for AudioStream {
 
 /// Ouvre le flux d'une piste (un chemin, une fiche de bibliothèque, une piste de SACD).
 pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::Result<AudioStream> {
+    open_stream_for(track, options, &ClientFormats::browser())
+}
+
+/// Comme [`open_stream`], pour un client qui a dit ce qu'il décode : en `Auto`, le
+/// fichier part tel quel s'il le lit, sinon transcodé dans le meilleur format qu'il
+/// accepte ([`ClientFormats::transcode_target`] : FLAC, WAVE, puis AAC). Aucun format
+/// commun : `ErrorKind::Unsupported`.
+pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, client: &ClientFormats) -> io::Result<AudioStream> {
     let TrackRef { path, track } = track.into();
     let mut file = File::open(&path)?;
     let file_size = file.metadata()?.len();
@@ -142,7 +151,7 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
             track == TrackId::WHOLE
                 && equalizer.is_none()
                 && options.start_seconds <= 0.0
-                && browser_playable(format, analysis.codec, spec)
+                && client.plays(format, analysis.codec, spec)
                 && options.max_sample_rate.is_none_or(|max| spec.sample_rate <= max)
                 && options.max_bits.is_none_or(|max| matches!(spec.format, SampleFormat::Int { bits } if bits <= max) || spec.format == SampleFormat::Float)
         }
@@ -164,7 +173,13 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         let start = decoder.seek(frame)?;
         decoder = Box::new(StartedAt { inner: decoder, start });
     }
-    let mut rate = if options.format == StreamFormat::Aac {
+    let target = match options.format {
+        StreamFormat::Auto => client.transcode_target().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "Aucun format que le client sache lire")
+        })?,
+        other => other,
+    };
+    let mut rate = if target == StreamFormat::Aac {
         aac_rate(spec, options.max_sample_rate)
     } else {
         target_rate(spec, options.max_sample_rate)
@@ -172,12 +187,12 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
     if let Some(settings) = equalizer {
         if spec.format == SampleFormat::Dsd {
             // Le DSD est converti ici plutôt que dans le transcodeur : l'égaliseur agit sur du PCM.
-            decoder = Box::new(DsdPcmDecoder::new(decoder, rate.unwrap_or(88_200))?);
+            decoder = Box::new(DsdPcmDecoder::new(decoder, rate.unwrap_or(dsd_pcm_rate(spec)))?);
             rate = None;
         }
         decoder = Box::new(EqualizedDecoder::new(decoder, settings)?);
     }
-    let container = match options.format {
+    let container = match target {
         StreamFormat::Wav => TranscodeContainer::Wav,
         StreamFormat::Aac => TranscodeContainer::Aac,
         _ => TranscodeContainer::Flac,
@@ -207,21 +222,22 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
 
 /// Fichier qu'un navigateur courant lit sans aide.
 pub fn browser_playable(format: AudioFileFormat, codec: AudioCodec, spec: AudioSpec) -> bool {
-    let pcm_up_to_24 = matches!(spec.format, SampleFormat::Int { bits } if bits <= 24);
-    match format {
-        AudioFileFormat::Flac | AudioFileFormat::Wave => pcm_up_to_24,
-        AudioFileFormat::MpegAudio => codec == AudioCodec::Mp3,
-        AudioFileFormat::Mpeg4 => codec == AudioCodec::Aac,
-        AudioFileFormat::Ogg => matches!(codec, AudioCodec::Vorbis | AudioCodec::Opus),
-        _ => false,
-    }
+    ClientFormats::browser().plays(format, codec, spec)
 }
 
-/// Fréquence de sortie : celle de la source (88,2 kHz pour le DSD), ou la plus haute de sa
+/// Fréquence PCM d'un flux DSD transcodé : 88,2 kHz pour le DSD64, 176,4 kHz au-delà
+/// (DSD128, DSD256…), qui garde l'ultrason que porte un DSD plus fin.
+fn dsd_pcm_rate(spec: AudioSpec) -> u32 {
+    if spec.sample_rate > 3_072_000 { 176_400 } else { 88_200 }
+}
+
+/// Fréquence de sortie : celle de la source ([`dsd_pcm_rate`] pour le DSD), ou la plus haute de sa
 /// famille (44,1 ou 48 kHz × 2ⁿ) sous la limite.
-fn target_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
-    let source = if spec.format == SampleFormat::Dsd { 88_200 } else { spec.sample_rate };
-    let max = max?;
+pub(super) fn target_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
+    let source = if spec.format == SampleFormat::Dsd { dsd_pcm_rate(spec) } else { spec.sample_rate };
+    let Some(max) = max else {
+        return (spec.format == SampleFormat::Dsd).then_some(source);
+    };
     if source <= max {
         return (spec.format == SampleFormat::Dsd).then_some(source);
     }
@@ -237,7 +253,7 @@ fn target_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
 /// limites (48 kHz, et `max`), sinon 44,1 ou 48 kHz selon sa famille (ou la limite).
 pub(super) fn aac_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
     let limit = max.map_or(AAC_MAX_SAMPLE_RATE, |max| max.min(AAC_MAX_SAMPLE_RATE));
-    let source = if spec.format == SampleFormat::Dsd { 88_200 } else { spec.sample_rate };
+    let source = if spec.format == SampleFormat::Dsd { dsd_pcm_rate(spec) } else { spec.sample_rate };
     if spec.format != SampleFormat::Dsd && source <= limit && supported_sample_rate(source) {
         return None;
     }
