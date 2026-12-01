@@ -19,8 +19,8 @@ cargo run --release --example integration -- D:\Musique --play   # joue les 3 pr
 
 | Besoin | Dépendance |
 | --- | --- |
-| Lecteur local, bibliothèque et streaming | `karbon-audio = "0.1"` (tout est actif par défaut) |
-| Serveur sans carte son (scan et streaming) | `karbon-audio = { version = "0.1", default-features = false, features = ["transcode"] }` |
+| Lecteur local, bibliothèque et streaming | `karbon-audio = "0.2"` (tout est actif par défaut) |
+| Serveur sans carte son (scan et streaming) | `karbon-audio = { version = "0.2", default-features = false, features = ["transcode"] }` |
 | Réponses JSON directes | ajouter `features = ["serde"]` |
 
 Avec `serde`, ces types se sérialisent et se désérialisent :

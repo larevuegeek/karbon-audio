@@ -201,3 +201,60 @@ fn equalized_sacd_track_is_converted_first() {
     assert_eq!(spec.sample_rate, 44_100);
     assert!((planes[0].len() as i64 - 1_764).abs() < 64, "{} trames", planes[0].len());
 }
+
+#[test]
+fn aac_streams_are_lossy_stereo_at_the_requested_bitrate() {
+    let directory = TempDir::new("aac");
+    let path = directory.0.join("a.wav");
+    wav(&path, 96_000, 24, 96_000 * 3);
+    let options = StreamOptions { format: StreamFormat::Aac, bitrate: Some(128_000), ..StreamOptions::default() };
+    let stream = open_stream(&path, &options).unwrap();
+    assert!(stream.is_transcoded());
+    assert_eq!(stream.mime_type(), "audio/aac");
+    assert_eq!((stream.spec().sample_rate, stream.spec().channels), (48_000, 2));
+    let bytes = read_all(stream);
+    let kbps = bytes.len() as f64 * 8.0 / 3.0 / 1000.0;
+    assert!((100.0..150.0).contains(&kbps), "{kbps:.0} kbit/s");
+
+    let mut decoder = open_audio_decoder_from(Box::new(Cursor::new(bytes)), DecoderOptions::default()).unwrap();
+    assert_eq!((decoder.spec().sample_rate, decoder.spec().channels), (48_000, 2));
+    let mut frames = 0;
+    while let Some(block) = decoder.next_block().unwrap() {
+        frames += block.frames;
+    }
+    // Trois secondes, plus le délai de l'encodeur et la dernière trame complétée.
+    assert!((48_000 * 3..48_000 * 3 + 3 * 1024).contains(&frames), "{frames}");
+}
+
+#[test]
+fn aac_keeps_aac_rates_and_lowers_the_others() {
+    use super::audio_stream::aac_rate;
+    use crate::decoder::AudioSpec;
+    let pcm = |rate| AudioSpec { sample_rate: rate, channels: 2, format: SampleFormat::Int { bits: 24 } };
+    assert_eq!(aac_rate(pcm(44_100), None), None);
+    assert_eq!(aac_rate(pcm(96_000), None), Some(48_000));
+    assert_eq!(aac_rate(pcm(176_400), None), Some(44_100));
+    assert_eq!(aac_rate(pcm(37_800), None), Some(48_000));
+    assert_eq!(aac_rate(pcm(44_100), Some(22_050)), Some(22_050));
+    let dsd = AudioSpec { sample_rate: 2_822_400, channels: 2, format: SampleFormat::Dsd };
+    assert_eq!(aac_rate(dsd, None), Some(44_100));
+}
+
+#[test]
+fn aac_folds_multichannel_down_to_stereo() {
+    let directory = TempDir::new("aac51");
+    let path = directory.0.join("a.wav");
+    let planes: Vec<Vec<i32>> = (0..6).map(|channel| (0..48_000).map(|n| ((n * (channel + 3) * 37) % 20_000) - 10_000).collect()).collect();
+    let slices: Vec<&[i32]> = planes.iter().map(Vec::as_slice).collect();
+    let mut data = Vec::new();
+    write_wav_int(&slices, 16, &mut data);
+    let mut file = wav_header(48_000, 6, WavSampleFormat::Int { bits: 16 }, Some(data.len() as u64));
+    file.extend(data);
+    std::fs::write(&path, file).unwrap();
+
+    let options = StreamOptions { format: StreamFormat::Aac, ..StreamOptions::default() };
+    let stream = open_stream(&path, &options).unwrap();
+    assert_eq!(stream.spec().channels, 2);
+    let decoder = open_audio_decoder_from(Box::new(Cursor::new(read_all(stream))), DecoderOptions::default()).unwrap();
+    assert_eq!(decoder.spec().channels, 2);
+}

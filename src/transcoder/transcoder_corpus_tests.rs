@@ -141,6 +141,7 @@ fn open_output(target: &Path, container: TranscodeContainer) -> io::Result<Box<d
             let layout = read_wave_layout(&mut file)?;
             Box::new(PcmDecoder::new(file, layout)?)
         }
+        TranscodeContainer::Aac => crate::decoder::open_audio_decoder_from(file, crate::decoder::DecoderOptions::default())?,
     })
 }
 

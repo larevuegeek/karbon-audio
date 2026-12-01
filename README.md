@@ -43,8 +43,9 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
 - **Parametric equalizer:** double-precision biquads (Audio EQ Cookbook) with peak, shelf, pass, notch and all-pass bands, per-channel bands, automatic anti-clipping preamp, 10-band graphic presets, and Equalizer APO / AutoEQ import and export. It is applied at the output, so changes are heard at once, with a 20 ms crossfade between settings. Neutral settings stay bit-perfect, and DSD is never equalized. HTTP streams can be equalized too.
 - **Integration:** `AudioPlayer` is a `Clone + Send + Sync` handle. Events come through subscriptions that can be read without waiting, with a timeout or with `.await`, under any async runtime. `serde` support is optional.
 - **Library:** a parallel, cancellable `LibraryScanner` skips unchanged files and yields one `LibraryTrack` per track, with the usual library-cache columns (title, artists, album, numbers, year, genre, duration, bitrate, format, MIME type, size, extra tags, cover). SACD images are expanded per track.
-- **HTTP streaming:** `open_stream` serves browser-friendly files as they are, with `Content-Length` and range support, and transcodes everything else (DSD, SACD, APE, WavPack, ALAC…) to FLAC on the fly. Rate and depth limits are optional.
-- **Transcoder:** a `Read` stream (ready for HTTP) to FLAC or WAV, with an in-house FLAC encoder, polyphase resampler, DSD → PCM and TPDF dither. Same-format transcoding is bit-perfect.
+- **HTTP streaming:** `open_stream` serves browser-friendly files as they are, with `Content-Length` and range support, and transcodes everything else (DSD, SACD, APE, WavPack, ALAC…) to FLAC on the fly. Rate and depth limits are optional. `StreamFormat::Aac` serves a lossy stream at a chosen bitrate instead, for mobile networks.
+- **Transcoder:** a `Read` stream (ready for HTTP) to FLAC, WAV or AAC, with an in-house FLAC encoder, polyphase resampler, DSD → PCM and TPDF dither. Same-format transcoding is bit-perfect.
+- **AAC encoder:** in-house AAC-LC in ADTS frames, playable by browsers, iOS and Android: psychoacoustic model (tonality, Schroeder spreading, absolute threshold), block switching on attacks against pre-echo, per-band mid/side stereo, average bitrate held with a bit reservoir. Multichannel sources are folded down to stereo (ITU-R BS.775). About 90× real time on one core.
 
 ## Cargo features
 
@@ -52,7 +53,7 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 
 | Feature | Provides |
 |---|---|
-| `transcode` | `transcoder`, `encoder` (FLAC, WAV), `resampler`, DSD → PCM, `streaming` (HTTP) |
+| `transcode` | `transcoder`, `encoder` (FLAC, WAV, AAC), `resampler`, DSD → PCM, `streaming` (HTTP) |
 | `output` | `output`: WASAPI, ALSA, CoreAudio, DoP (the only external dependency, `windows-sys`, is Windows-only) |
 | `player` | `player`: queue, gapless, seek, crossfade (enables `output` and `transcode`) |
 | `serde` (off by default) | `Serialize`/`Deserialize` on public data types: player status, events and queue, tags, metadata, library records |
@@ -63,7 +64,7 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 A headless server can skip the sound card code:
 
 ```toml
-karbon-audio = { version = "0.1", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
+karbon-audio = { version = "0.2", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
 ```
 
 Without `wma`, `dts` and `aac-ps34`, the build contains no LGPL code at all (see [License](#license)): WMA and DTS files are still probed and their tags read, but decoding them returns `Unsupported`, and HE-AAC v2 streams that use IPD/OPD or 34 bands are rendered with baseline Parametric Stereo.
@@ -155,6 +156,7 @@ cargo run --release -- --list-devices
 cargo run --release -- --play track.dsf --exclusive
 cargo run --release -- --play track.flac --eq ParametricEQ.txt    # or a preset: --eq rock
 cargo run --release -- --transcode track.dsf track.flac --rate 88200 --bits 24
+cargo run --release -- --transcode track.flac track.aac --bitrate 160000
 cargo run --release -- --inspect track.mp3
 ```
 

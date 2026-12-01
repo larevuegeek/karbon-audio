@@ -1,11 +1,12 @@
 //! Tables de Huffman normatives (ISO/IEC 13818-7 annexe A, ISO/IEC 14496-3 tableaux 4.A.1 à 4.A.12).
-//! Une entrée par index de la norme : `(longueur << 24) | mot de code`.
+//! Une entrée par index de la norme : `(longueur << 24) | mot de code`. Partagées avec
+//! l'encodeur (`encoder::aac`), qui écrit ces mêmes mots.
 //! Identiques, entrée par entrée, aux tables `huff_ctab*` (mots de code) et `huff_ltab*`
 //! (longueurs) de l'encodeur de référence 3GPP TS 26.410 (26410-i00, `aac_rom.c`).
 
 /// Facteurs d'échelle : index = écart + 60.
 #[rustfmt::skip]
-pub(super) const SCALEFACTOR: [u32; 121] = [
+pub(crate) const SCALEFACTOR: [u32; 121] = [
     0x1203ffe8, 0x1203ffe6, 0x1203ffe7, 0x1203ffe5, 0x1307fff5, 0x1307fff1, 0x1307ffed, 0x1307fff6,
     0x1307ffee, 0x1307ffef, 0x1307fff0, 0x1307fffc, 0x1307fffd, 0x1307ffff, 0x1307fffe, 0x1307fff7,
     0x1307fff8, 0x1307fffb, 0x1307fff9, 0x1203ffe4, 0x1307fffa, 0x1203ffe3, 0x1101ffef, 0x1101fff0,
@@ -26,7 +27,7 @@ pub(super) const SCALEFACTOR: [u32; 121] = [
 
 /// Livre spectral 1 : quadruplets signés, LAV 1.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_1: [u32; 81] = [
+pub(crate) const SPECTRUM_1: [u32; 81] = [
     0x0b0007f8, 0x090001f1, 0x0b0007fd, 0x0a0003f5, 0x07000068, 0x0a0003f0, 0x0b0007f7, 0x090001ec,
     0x0b0007f5, 0x0a0003f1, 0x07000072, 0x0a0003f4, 0x07000074, 0x05000011, 0x07000076, 0x090001eb,
     0x0700006c, 0x0a0003f6, 0x0b0007fc, 0x090001e1, 0x0b0007f1, 0x090001f0, 0x07000061, 0x090001f6,
@@ -42,7 +43,7 @@ pub(super) const SPECTRUM_1: [u32; 81] = [
 
 /// Livre spectral 2 : quadruplets signés, LAV 1.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_2: [u32; 81] = [
+pub(crate) const SPECTRUM_2: [u32; 81] = [
     0x090001f3, 0x0700006f, 0x090001fd, 0x080000eb, 0x06000023, 0x080000ea, 0x090001f7, 0x080000e8,
     0x090001fa, 0x080000f2, 0x0600002d, 0x07000070, 0x06000020, 0x05000006, 0x0600002b, 0x0700006e,
     0x06000028, 0x080000e9, 0x090001f9, 0x07000066, 0x080000f8, 0x080000e7, 0x0600001b, 0x080000f1,
@@ -58,7 +59,7 @@ pub(super) const SPECTRUM_2: [u32; 81] = [
 
 /// Livre spectral 3 : quadruplets non signés, LAV 2.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_3: [u32; 81] = [
+pub(crate) const SPECTRUM_3: [u32; 81] = [
     0x01000000, 0x04000009, 0x080000ef, 0x0400000b, 0x05000019, 0x080000f0, 0x090001eb, 0x090001e6,
     0x0a0003f2, 0x0400000a, 0x06000035, 0x090001ef, 0x06000034, 0x06000037, 0x090001e9, 0x090001ed,
     0x090001e7, 0x0a0003f3, 0x090001ee, 0x0a0003ed, 0x0d001ffa, 0x090001ec, 0x090001f2, 0x0b0007f9,
@@ -74,7 +75,7 @@ pub(super) const SPECTRUM_3: [u32; 81] = [
 
 /// Livre spectral 4 : quadruplets non signés, LAV 2.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_4: [u32; 81] = [
+pub(crate) const SPECTRUM_4: [u32; 81] = [
     0x04000007, 0x05000016, 0x080000f6, 0x05000018, 0x04000008, 0x080000ef, 0x090001ef, 0x080000f3,
     0x0b0007f8, 0x05000019, 0x05000017, 0x080000ed, 0x05000015, 0x04000001, 0x080000e2, 0x080000f0,
     0x07000070, 0x0a0003f0, 0x090001ee, 0x080000f1, 0x0b0007fa, 0x080000ee, 0x080000e4, 0x0a0003f2,
@@ -90,7 +91,7 @@ pub(super) const SPECTRUM_4: [u32; 81] = [
 
 /// Livre spectral 5 : paires signées, LAV 4.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_5: [u32; 81] = [
+pub(crate) const SPECTRUM_5: [u32; 81] = [
     0x0d001fff, 0x0c000ff7, 0x0b0007f4, 0x0b0007e8, 0x0a0003f1, 0x0b0007ee, 0x0b0007f9, 0x0c000ff8,
     0x0d001ffd, 0x0c000ffd, 0x0b0007f1, 0x0a0003e8, 0x090001e8, 0x080000f0, 0x090001ec, 0x0a0003ee,
     0x0b0007f2, 0x0c000ffa, 0x0c000ff4, 0x0a0003ef, 0x090001f2, 0x080000e8, 0x07000070, 0x080000ec,
@@ -106,7 +107,7 @@ pub(super) const SPECTRUM_5: [u32; 81] = [
 
 /// Livre spectral 6 : paires signées, LAV 4.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_6: [u32; 81] = [
+pub(crate) const SPECTRUM_6: [u32; 81] = [
     0x0b0007fe, 0x0a0003fd, 0x090001f1, 0x090001eb, 0x090001f4, 0x090001ea, 0x090001f0, 0x0a0003fc,
     0x0b0007fd, 0x0a0003f6, 0x090001e5, 0x080000ea, 0x0700006c, 0x07000071, 0x07000068, 0x080000f0,
     0x090001e6, 0x0a0003f7, 0x090001f3, 0x080000ef, 0x06000032, 0x06000027, 0x06000028, 0x06000026,
@@ -122,7 +123,7 @@ pub(super) const SPECTRUM_6: [u32; 81] = [
 
 /// Livre spectral 7 : paires non signées, LAV 7.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_7: [u32; 64] = [
+pub(crate) const SPECTRUM_7: [u32; 64] = [
     0x01000000, 0x03000005, 0x06000037, 0x07000074, 0x080000f2, 0x090001eb, 0x0a0003ed, 0x0b0007f7,
     0x03000004, 0x0400000c, 0x06000035, 0x07000071, 0x080000ec, 0x080000ee, 0x090001ee, 0x090001f5,
     0x06000036, 0x06000034, 0x07000072, 0x080000ea, 0x080000f1, 0x090001e9, 0x090001f3, 0x0a0003f5,
@@ -135,7 +136,7 @@ pub(super) const SPECTRUM_7: [u32; 64] = [
 
 /// Livre spectral 8 : paires non signées, LAV 7.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_8: [u32; 64] = [
+pub(crate) const SPECTRUM_8: [u32; 64] = [
     0x0500000e, 0x04000005, 0x05000010, 0x06000030, 0x0700006f, 0x080000f1, 0x090001fa, 0x0a0003fe,
     0x04000003, 0x03000000, 0x04000004, 0x05000012, 0x0600002c, 0x0700006a, 0x07000075, 0x080000f8,
     0x0500000f, 0x04000002, 0x04000006, 0x05000014, 0x0600002e, 0x07000069, 0x07000072, 0x080000f5,
@@ -148,7 +149,7 @@ pub(super) const SPECTRUM_8: [u32; 64] = [
 
 /// Livre spectral 9 : paires non signées, LAV 12.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_9: [u32; 169] = [
+pub(crate) const SPECTRUM_9: [u32; 169] = [
     0x01000000, 0x03000005, 0x06000037, 0x080000e7, 0x090001de, 0x0a0003ce, 0x0a0003d9, 0x0b0007c8,
     0x0b0007cd, 0x0c000fc8, 0x0c000fdd, 0x0d001fe4, 0x0d001fec, 0x03000004, 0x0400000c, 0x06000035,
     0x07000072, 0x080000ea, 0x080000ed, 0x090001e2, 0x0a0003d1, 0x0a0003d3, 0x0a0003e0, 0x0b0007d8,
@@ -175,7 +176,7 @@ pub(super) const SPECTRUM_9: [u32; 169] = [
 
 /// Livre spectral 10 : paires non signées, LAV 12.
 #[rustfmt::skip]
-pub(super) const SPECTRUM_10: [u32; 169] = [
+pub(crate) const SPECTRUM_10: [u32; 169] = [
     0x06000022, 0x05000008, 0x0600001d, 0x06000026, 0x0700005f, 0x080000d3, 0x090001cf, 0x0a0003d0,
     0x0a0003d7, 0x0a0003ed, 0x0b0007f0, 0x0b0007f6, 0x0c000ffd, 0x05000007, 0x04000000, 0x04000001,
     0x05000009, 0x06000020, 0x07000054, 0x07000060, 0x080000d5, 0x080000dc, 0x090001d4, 0x0a0003cd,
@@ -202,7 +203,7 @@ pub(super) const SPECTRUM_10: [u32; 169] = [
 
 /// Livre spectral 11 : paires non signées, LAV 16 (16 = échappement).
 #[rustfmt::skip]
-pub(super) const SPECTRUM_11: [u32; 289] = [
+pub(crate) const SPECTRUM_11: [u32; 289] = [
     0x04000000, 0x05000006, 0x06000019, 0x0700003d, 0x0800009c, 0x080000c6, 0x090001a7, 0x0a000390,
     0x0a0003c2, 0x0a0003df, 0x0b0007e6, 0x0b0007f3, 0x0c000ffb, 0x0b0007ec, 0x0c000ffa, 0x0c000ffe,
     0x0a00038e, 0x05000005, 0x04000001, 0x05000008, 0x06000014, 0x07000037, 0x07000042, 0x08000092,

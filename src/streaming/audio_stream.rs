@@ -1,10 +1,11 @@
 //! Flux d'une piste pour une réponse HTTP : le fichier tel quel quand le client sait le
-//! lire, transcodé en FLAC (ou WAVE) sinon. Le flux est un `Read + Send` avec son type
+//! lire, transcodé en FLAC (ou WAVE) sinon, ou en AAC à débit choisi (réseau mobile). Le flux est un `Read + Send` avec son type
 //! MIME et, pour un fichier servi tel quel, sa taille (requêtes `Range` possibles).
 //! L'égaliseur peut être appliqué au flux transcodé (le DSD est alors converti en PCM avant).
 
 use crate::analyser::read_audio_analysis_from;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_track};
+use crate::encoder::aac::supported_sample_rate;
 use crate::dsp::{EqualizedDecoder, EqualizerSettings};
 use crate::library::TrackRef;
 use crate::source::codec::AudioCodec;
@@ -26,7 +27,13 @@ pub enum StreamFormat {
     Original,
     Flac,
     Wav,
+    /// AAC-LC (ADTS) avec perte, au débit de `StreamOptions::bitrate` : stéréo au plus,
+    /// 48 kHz au plus. Pour écouter avec peu de débit.
+    Aac,
 }
+
+/// Fréquence la plus haute d'un flux AAC servi en streaming.
+const AAC_MAX_SAMPLE_RATE: u32 = 48_000;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -43,6 +50,8 @@ pub struct StreamOptions {
     pub start_seconds: f64,
     /// Égaliseur appliqué au flux ; actif (non neutre), il impose le transcodage en `Auto`.
     pub equalizer: Option<EqualizerSettings>,
+    /// Débit d'un flux `Aac`, en bits par seconde ; `None` : 160 kbit/s en stéréo.
+    pub bitrate: Option<u32>,
 }
 
 enum Body {
@@ -137,7 +146,7 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
                 && options.max_sample_rate.is_none_or(|max| spec.sample_rate <= max)
                 && options.max_bits.is_none_or(|max| matches!(spec.format, SampleFormat::Int { bits } if bits <= max) || spec.format == SampleFormat::Float)
         }
-        StreamFormat::Flac | StreamFormat::Wav => false,
+        StreamFormat::Flac | StreamFormat::Wav | StreamFormat::Aac => false,
     };
     if original {
         return Ok(AudioStream {
@@ -155,7 +164,11 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         let start = decoder.seek(frame)?;
         decoder = Box::new(StartedAt { inner: decoder, start });
     }
-    let mut rate = target_rate(spec, options.max_sample_rate);
+    let mut rate = if options.format == StreamFormat::Aac {
+        aac_rate(spec, options.max_sample_rate)
+    } else {
+        target_rate(spec, options.max_sample_rate)
+    };
     if let Some(settings) = equalizer {
         if spec.format == SampleFormat::Dsd {
             // Le DSD est converti ici plutôt que dans le transcodeur : l'égaliseur agit sur du PCM.
@@ -164,9 +177,14 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
         }
         decoder = Box::new(EqualizedDecoder::new(decoder, settings)?);
     }
-    let container = if options.format == StreamFormat::Wav { TranscodeContainer::Wav } else { TranscodeContainer::Flac };
+    let container = match options.format {
+        StreamFormat::Wav => TranscodeContainer::Wav,
+        StreamFormat::Aac => TranscodeContainer::Aac,
+        _ => TranscodeContainer::Flac,
+    };
     let mut transcode = TranscodeOptions::new(container);
     transcode.sample_rate = rate;
+    transcode.bitrate = options.bitrate;
     let source_bits = match spec.format {
         SampleFormat::Int { bits } => bits,
         _ => 24,
@@ -176,7 +194,8 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
     let remaining = decoder.total_frames();
     let remaining_rate = decoder.spec().sample_rate;
     let transcoder = Transcoder::new(decoder, transcode)?;
-    let output = AudioSpec { sample_rate: transcoder.sample_rate(), channels: spec.channels, format: SampleFormat::Int { bits: transcoder.bits() } };
+    let format = if container.is_lossy() { SampleFormat::Float } else { SampleFormat::Int { bits: transcoder.bits() } };
+    let output = AudioSpec { sample_rate: transcoder.sample_rate(), channels: transcoder.output_channels(), format };
     Ok(AudioStream {
         body: Body::Transcoded(Box::new(transcoder)),
         mime_type: container.mime_type(),
@@ -212,6 +231,23 @@ fn target_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
         rate *= 2;
     }
     Some(if rate <= max { rate } else { max })
+}
+
+/// Fréquence d'un flux AAC : celle de la source si l'AAC la porte et qu'elle respecte les
+/// limites (48 kHz, et `max`), sinon 44,1 ou 48 kHz selon sa famille (ou la limite).
+pub(super) fn aac_rate(spec: AudioSpec, max: Option<u32>) -> Option<u32> {
+    let limit = max.map_or(AAC_MAX_SAMPLE_RATE, |max| max.min(AAC_MAX_SAMPLE_RATE));
+    let source = if spec.format == SampleFormat::Dsd { 88_200 } else { spec.sample_rate };
+    if spec.format != SampleFormat::Dsd && source <= limit && supported_sample_rate(source) {
+        return None;
+    }
+    let family = if source % 44_100 == 0 || source % 11_025 == 0 { 44_100 } else { 48_000 };
+    let mut rate = family.min(limit);
+    // Une limite basse (22,05 kHz…) : la fréquence AAC la plus haute qui la respecte.
+    while !supported_sample_rate(rate) {
+        rate -= 1;
+    }
+    Some(rate)
 }
 
 /// Décodeur dont le début est déplacé à `start` : durée et positions comptées depuis là

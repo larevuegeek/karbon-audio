@@ -3,7 +3,7 @@
 //! ```text
 //! karbon-audio --list-devices
 //! karbon-audio --play <fichier> [--device <id>] [--exclusive] [--seconds N] [--seek S] [--then <fichier>]
-//! karbon-audio --transcode <entrée> <sortie> [--format flac|wav] [--rate N] [--bits N]
+//! karbon-audio --transcode <entrée> <sortie> [--format flac|wav|aac] [--rate N] [--bits N] [--bitrate N]
 //! karbon-audio --inspect <fichier>
 //! karbon-audio --scan <dossier>
 //! ```
@@ -64,8 +64,11 @@ fn run(args: &[String]) -> io::Result<bool> {
 fn transcode(args: &[String]) -> io::Result<()> {
     use karbon_audio::transcoder::{TranscodeContainer, TranscodeOptions, transcode_file};
     let mut options = TranscodeOptions::new(TranscodeContainer::Flac);
-    if args[1].to_ascii_lowercase().ends_with(".wav") {
+    let target = args[1].to_ascii_lowercase();
+    if target.ends_with(".wav") {
         options.container = TranscodeContainer::Wav;
+    } else if target.ends_with(".aac") {
+        options.container = TranscodeContainer::Aac;
     }
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
@@ -73,11 +76,13 @@ fn transcode(args: &[String]) -> io::Result<()> {
             "--format" => {
                 options.container = match rest.next().map(String::as_str) {
                     Some("wav") => TranscodeContainer::Wav,
+                    Some("aac") => TranscodeContainer::Aac,
                     _ => TranscodeContainer::Flac,
                 }
             }
             "--rate" => options.sample_rate = rest.next().and_then(|value| value.parse().ok()),
             "--bits" => options.bits = rest.next().and_then(|value| value.parse().ok()),
+            "--bitrate" => options.bitrate = rest.next().and_then(|value| value.parse().ok()),
             _ => {}
         }
     }
