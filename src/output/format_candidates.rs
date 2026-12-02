@@ -91,3 +91,18 @@ pub fn channel_mask(channels: u16) -> u32 {
         _ => 0,
     }
 }
+
+/// Autres masques que certains pilotes attendent pour le même nombre de canaux :
+/// 5.1 « côtés » au lieu de « arrière », 7.1 « large » (ancienne disposition de Windows).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // utilisé par WASAPI seulement
+pub fn alternate_channel_masks(channels: u16) -> &'static [u32] {
+    match channels {
+        6 => &[0x60F], // 5.1 : AvG AvD C LFE LatG LatD
+        8 => &[0xFF],  // 7.1 large : AvG AvD C LFE ArG ArD AvCG AvCD
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+#[path = "format_candidates_tests.rs"]
+mod tests;

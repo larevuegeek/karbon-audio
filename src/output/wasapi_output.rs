@@ -9,7 +9,9 @@
 use super::audio_output::{
     AudioOutput, HardwareFormat, HardwareSample, OutputDevice, OutputOptions, OutputState, output_unsupported,
 };
-use super::format_candidates::{SampleCandidate, channel_mask, hardware_rate, sample_candidates};
+use super::format_candidates::{
+    SampleCandidate, alternate_channel_masks, channel_mask, hardware_rate, sample_candidates,
+};
 use super::period_buffer::PeriodBuffer;
 use super::wasapi_ffi::{
     AudioClient, AudioClock, Device, DeviceEnumerator, Event, MixFormat, ProAudioPriority, RenderClient,
@@ -81,13 +83,24 @@ fn open_exclusive(device: &Device, spec: AudioSpec, options: &OutputOptions) -> 
     let period_hns = if options.buffer_ms > 0 { i64::from(options.buffer_ms) * HNS_PER_MS } else { default_period };
     let mut last_error = None;
     for candidate in sample_candidates(&spec, false) {
-        let format = wave_format(rate, spec.channels, candidate);
-        if !probe.supports_exclusive(&format) {
+        // Le descripteur exact accepté par le pilote est celui qui ouvre le flux.
+        let Some((index, format)) = wave_variants(rate, spec.channels, candidate)
+            .into_iter()
+            .enumerate()
+            .find(|(_, format)| probe.supports_exclusive(format))
+        else {
             continue;
-        }
+        };
         match initialize_exclusive(device, &format, period_hns, rate) {
             Ok(client) => {
-                let note = (!candidate.lossless).then(|| "conversion de résolution".to_string());
+                let mut notes = Vec::new();
+                if !candidate.lossless {
+                    notes.push("conversion de résolution".to_string());
+                }
+                if index > 0 {
+                    notes.push(format!("description du format adaptée au pilote ({})", format.layout()));
+                }
+                let note = (!notes.is_empty()).then(|| notes.join(" ; "));
                 return WasapiOutput::new(client, spec, rate, candidate, true, candidate.lossless, note);
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => last_error = Some(error),
@@ -139,6 +152,20 @@ fn describe_mixer(mix: &MixFormat, rate: u32) -> String {
     let kind = if mix.float { "flottant" } else { "entier" };
     let resampling = if mix.sample_rate == rate { "même fréquence, volume système appliqué" } else { "rééchantillonné" };
     format!("mixeur Windows {} Hz {} bits {kind}, {} canaux : {resampling}", mix.sample_rate, mix.bits, mix.channels)
+}
+
+/// Descriptions d'un même format, de la plus standard à la plus tolérée. Les pilotes de DAC
+/// USB n'acceptent pas tous le masque officiel : masques d'autres dispositions (5.1, 7.1),
+/// masque nul, puis WAVEFORMATEX simple. Les échantillons envoyés restent identiques.
+fn wave_variants(rate: u32, channels: u16, candidate: SampleCandidate) -> Vec<WaveFormat> {
+    let standard = wave_format(rate, channels, candidate);
+    let mut list = vec![standard];
+    list.extend(alternate_channel_masks(channels).iter().map(|&mask| standard.with_mask(mask)));
+    if channel_mask(channels) != 0 {
+        list.push(standard.with_mask(0));
+    }
+    list.extend(standard.plain());
+    list
 }
 
 fn wave_format(rate: u32, channels: u16, candidate: SampleCandidate) -> WaveFormat {
@@ -402,3 +429,7 @@ impl Drop for WasapiOutput {
         let _ = self.close();
     }
 }
+
+#[cfg(test)]
+#[path = "wasapi_output_tests.rs"]
+mod tests;

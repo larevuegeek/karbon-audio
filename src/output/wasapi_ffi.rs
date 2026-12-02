@@ -30,6 +30,7 @@ const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf
 const IID_IAUDIO_CLOCK: GUID = GUID::from_u128(0xcd63314f_3fba_4a1b_812c_ef96358728e7);
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const E_NOTFOUND: HRESULT = 0x8007_0490_u32 as HRESULT;
@@ -405,6 +406,40 @@ impl WaveFormat {
             dwChannelMask: mask,
             SubFormat: if float { SUBTYPE_IEEE_FLOAT } else { SUBTYPE_PCM },
         })
+    }
+
+    /// Le même format avec un autre masque de haut-parleurs (0 = positions non précisées).
+    pub fn with_mask(mut self, mask: u32) -> Self {
+        self.0.dwChannelMask = mask;
+        self
+    }
+
+    /// Le même format en WAVEFORMATEX simple, sans extension : certains pilotes de DAC USB ne
+    /// reconnaissent que lui. `None` quand l'extension est obligatoire (plus de 2 canaux, ou
+    /// bits utiles différents de la taille du conteneur, comme le 24 dans 32).
+    pub fn plain(&self) -> Option<Self> {
+        let mut base = self.0.Format;
+        // SAFETY : lecture d'un champ Copy d'une union toujours initialisée par `new`.
+        let valid_bits = unsafe { self.0.Samples.wValidBitsPerSample };
+        if base.nChannels > 2 || valid_bits != base.wBitsPerSample {
+            return None;
+        }
+        let sub = self.0.SubFormat;
+        let float = sub.data1 == SUBTYPE_IEEE_FLOAT.data1;
+        base.wFormatTag = if float { WAVE_FORMAT_IEEE_FLOAT } else { WAVE_FORMAT_PCM };
+        base.cbSize = 0;
+        Some(Self(WAVEFORMATEXTENSIBLE { Format: base, ..self.0 }))
+    }
+
+    /// Description courte pour les messages : « extensible, masque 0x3 » ou « simple ».
+    pub fn layout(&self) -> String {
+        let base = self.0.Format;
+        if base.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+            let mask = self.0.dwChannelMask;
+            format!("extensible, masque {mask:#x}")
+        } else {
+            "simple".to_string()
+        }
     }
 
     fn as_ptr(&self) -> *const WAVEFORMATEX {

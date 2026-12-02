@@ -33,8 +33,8 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
 
 ## Playback and transcoding
 
-- **Output:** WASAPI exclusive/shared (Windows), ALSA loaded at runtime (Linux, works in headless Docker), CoreAudio (macOS). Bit-perfect when the device accepts the native format, automatic fallback otherwise.
-- **DSD:** native DoP output, or automatic DSD → PCM conversion.
+- **Output:** WASAPI exclusive/shared (Windows), ALSA loaded at runtime (Linux, works in headless Docker), CoreAudio (macOS). Bit-perfect when the device accepts the native format, automatic fallback otherwise. Exclusive mode tries every container (16-bit, 24-bit packed, 24-in-32, 32-bit, float) and, on Windows, the format descriptions USB DAC drivers actually accept (alternate or null channel mask, plain `WAVEFORMATEX`).
+- **DSD:** native DoP output (WASAPI and ALSA, carried in 24-bit packed, 24-in-32 or 32-bit), or automatic DSD → PCM conversion (always on macOS).
 - **Player:** play, pause, resume, seek, a queue with stable ids (SACD tracks included), repeat modes, gapless transitions. A lock-free ring buffer (10 s by default) sits between a decoding thread and the output thread; the next queued track is opened ahead and read fully into memory (512 MiB budget), so a slow NAS never interrupts playback. Optional ReplayGain (track, album, smart), instant software volume with ramp, and our own resampler (three qualities, up to ≈ 150 dB) when the card refuses a rate in exclusive mode. Neutral settings stay bit-perfect; otherwise TPDF dither.
 - **No gaps, no pops:**
   - DoP never stops: a 100 ms DSD-silence preroll lets the DAC lock, pause sends DSD silence with continuous markers, and consecutive DSD tracks share one stream;
