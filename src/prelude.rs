@@ -24,7 +24,7 @@ pub use crate::output::{HardwareFormat, OutputDevice, OutputOptions, list_output
 #[cfg(feature = "player")]
 pub use crate::player::{
     AudioPlayer, CrossfadeSettings, EventSubscription, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
-    ReplayGainSettings, RepeatMode, SourceProvider,
+    ReplayGainSettings, RepeatMode, SourceProvider, OutputOpener, system_opener, QualityProfile,
 };
 #[cfg(feature = "player")]
 pub use crate::decoder::{InputFormat, StreamInput, StreamKind};

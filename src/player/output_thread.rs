@@ -34,10 +34,14 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Ouverture d'une sortie (remplaçable par une fausse sortie dans les tests).
-pub(super) type OutputOpener = Arc<dyn Fn(AudioSpec, &OutputOptions) -> io::Result<Box<dyn AudioOutput>> + Send + Sync>;
+/// Ouverture d'une sortie pour le format d'une piste. Une sortie de l'application (réseau,
+/// enregistrement…) ou une enveloppe de celle du système (réservation du périphérique,
+/// formats écartés) : un format refusé par `Unsupported` est converti par le lecteur
+/// (DSD → PCM, multicanal → stéréo, autre fréquence quand `strict_exclusive` est demandé).
+pub type OutputOpener = Arc<dyn Fn(AudioSpec, &OutputOptions) -> io::Result<Box<dyn AudioOutput>> + Send + Sync>;
 
-pub(super) fn system_opener() -> OutputOpener {
+/// Sortie du système : WASAPI, ALSA ou CoreAudio (`open_audio_output`).
+pub fn system_opener() -> OutputOpener {
     Arc::new(open_audio_output)
 }
 

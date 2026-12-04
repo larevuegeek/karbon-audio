@@ -277,7 +277,7 @@ fn a_live_stream_plays_without_duration_and_ignores_seeking() {
         (path == wanted).then(|| Ok(StreamInput { reader: Box::new(std::io::Cursor::new(bytes.clone())), kind: StreamKind::Live, format: None }))
     });
     let (opener, recorded) = mock(None, true);
-    let player = AudioPlayer::with_parts(options(), opener, Some(sources)).unwrap();
+    let player = AudioPlayer::with_output(options(), opener, Some(sources)).unwrap();
     let events = player.subscribe();
     player.play(&live_path).unwrap();
     wait_started(&events);

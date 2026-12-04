@@ -210,6 +210,30 @@ while let Some(event) = events.next().await {   // dans une tâche asynchrone (t
 
 Un abonné qui ne lit plus garde au plus 1 024 événements ; au-delà, les plus anciens sont oubliés. Supprimer l'abonnement le retire.
 
+### Profils de qualité
+
+Un seul choix règle le compromis entre qualité et robustesse, pour une machine modeste (machine virtuelle, petit serveur ARM) :
+
+```rust
+let profile = QualityProfile::detect();                 // ou "low".parse()?
+let player = AudioPlayer::with_options(PlayerOptions {
+    output: OutputOptions { exclusive: true, ..OutputOptions::default() },
+    ..PlayerOptions::for_profile(profile)
+})?;
+```
+
+| Profil | Rééchantillonnage | Décodé d'avance | Préchargement | Tampon de la carte |
+| --- | --- | --- | --- | --- |
+| `High` | `VeryHigh` (≈ 150 dB) | 10 s | 512 Mio | celui du système |
+| `Medium` (défaut) | `High` (≈ 135 dB) | 10 s | 512 Mio | celui du système |
+| `Low` | `Fast` (≈ 100 dB) | 15 s | 256 Mio | 100 ms |
+| `Minimal` | `Fast` | 20 s | 256 Mio | 200 ms |
+
+- **Rééchantillonnage.** Il ne sert que si la carte refuse la fréquence, ou pour convertir le DSD en PCM : un fichier lu à sa fréquence reste bit-perfect quel que soit le profil.
+- **Tampon de la carte.** Plus long, il résiste mieux aux à-coups du système, mais pause et volume s'entendent d'autant plus tard.
+- **Détection.** `QualityProfile::detect()` choisit `Minimal` pour une machine virtuelle de moins de 4 cœurs, `Medium` pour une machine virtuelle ou un processeur de moins de 4 cœurs, `High` sinon. La virtualisation n'est reconnue que sous Linux (drapeau `hypervisor` du processeur) : sous Windows, cet indice apparaît aussi sur une machine réelle quand Hyper-V est actif.
+- `profile.apply(&mut options)` applique un profil à des options existantes ; `name()` et `FromStr` donnent un identifiant stable (`high`, `medium`, `low`, `minimal`).
+
 ### Enchaînements sans blanc ni claquement
 
 **Sans blanc.** Deux pistes de même format s'enchaînent dans le même flux, sans rouvrir la carte ni insérer de silence. C'est le cas d'un album en DSD, en DoP comme en natif.
@@ -297,6 +321,15 @@ player.play(Path::new("radio://exemple.org/flux"))?;
 - **Direct.** `StreamKind::Live` : pas de durée, un déplacement est ignoré. La source doit permettre de revenir sur ce qu'elle vient de rendre (lecture des en-têtes) ; un saut en avant qu'elle refuse est fait en lisant.
 - **Progressif.** `StreamKind::Progressive { len }` : la longueur annoncée tient lieu de taille du fichier, la durée et le déplacement fonctionnent comme sur un fichier.
 - Les tags ne sont pas lus sur ces sources (ReplayGain compris) : l'application les connaît par ailleurs.
+
+### Sortie fournie par l'application
+
+`AudioPlayer::with_output(options, opener, sources)` remplace l'ouverture de la carte son. `opener` est appelé pour chaque format de piste et rend un `Box<dyn AudioOutput>` :
+
+- une sortie à soi (diffusion réseau, enregistrement) qui reçoit les blocs comme une carte ;
+- ou une enveloppe de `system_opener()` : réserver le périphérique avant de l'ouvrir, écarter un format.
+
+Un refus `ErrorKind::Unsupported` est rattrapé par le lecteur : le DSD est converti en PCM, le multicanal réduit en stéréo, et avec `strict_exclusive` une autre fréquence est essayée puis rééchantillonnée. Une sortie qui n'accepte que le 44,1 kHz stéréo refuse donc simplement le reste.
 
 ## Récapitulatif des valeurs par défaut
 

@@ -152,22 +152,24 @@ impl AudioPlayer {
     }
 
     pub fn with_options(options: PlayerOptions) -> io::Result<Self> {
-        Self::with_parts(options, system_opener(), None)
+        Self::with_output(options, system_opener(), None)
     }
 
     /// Avec des sources fournies par l'application : pour les chemins qu'elle reconnaît
     /// (radio en cours, fichier encore en téléchargement), le flux à lire à la place du
     /// fichier. Un flux en direct n'a ni durée ni déplacement.
     pub fn with_sources(options: PlayerOptions, sources: SourceProvider) -> io::Result<Self> {
-        Self::with_parts(options, system_opener(), Some(sources))
+        Self::with_output(options, system_opener(), Some(sources))
     }
 
     #[cfg(test)]
     pub(super) fn with_opener(options: PlayerOptions, opener: OutputOpener) -> io::Result<Self> {
-        Self::with_parts(options, opener, None)
+        Self::with_output(options, opener, None)
     }
 
-    pub(super) fn with_parts(options: PlayerOptions, opener: OutputOpener, sources: Option<SourceProvider>) -> io::Result<Self> {
+    /// Avec une sortie fournie par l'application (`opener`), appelée à chaque format ; les
+    /// sources comme pour `with_sources`.
+    pub fn with_output(options: PlayerOptions, opener: OutputOpener, sources: Option<SourceProvider>) -> io::Result<Self> {
         if let Some(settings) = &options.equalizer {
             settings.validate()?;
         }
