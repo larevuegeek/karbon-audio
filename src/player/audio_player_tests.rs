@@ -249,6 +249,23 @@ fn queue_is_played_gapless_and_bit_exact() {
 }
 
 #[test]
+fn enqueue_right_after_play_keeps_the_queue() {
+    let directory = TempDir::new("enqueue-after-play");
+    let paths: Vec<PathBuf> = (0..3).map(|n| wav(&directory.0, &format!("{n}.wav"), 8_000, n as i32 + 1)).collect();
+    let (opener, _recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    let first = player.play(&paths[0]).unwrap();
+    // Avant même que le thread de lecture ait traité l'ordre.
+    assert_eq!(player.queue().current, Some(first));
+    player.enqueue(&paths[1]).unwrap();
+    player.enqueue(&paths[2]).unwrap();
+    let seen = until_finished(&events);
+    let started: Vec<PathBuf> = started_paths(&seen).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(started, paths, "les trois pistes, dans l'ordre");
+}
+
+#[test]
 fn player_handle_is_shareable() {
     fn shareable<T: Clone + Send + Sync + 'static>() {}
     shareable::<AudioPlayer>();

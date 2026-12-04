@@ -217,6 +217,8 @@ impl AudioPlayer {
         {
             let mut queue = lock(&self.inner.queue);
             queue.items = items;
+            // En cours dès la demande : un `enqueue` qui suit ne relance pas la lecture.
+            queue.current = Some(first);
             queue.revision += 1;
         }
         self.send(PlayerCommand::Start { item: first, frame: 0 })?;
@@ -225,8 +227,12 @@ impl AudioPlayer {
 
     /// Joue une entrée de la file ; faux si elle n'y est pas.
     pub fn jump(&self, item: QueueItemId) -> io::Result<bool> {
-        if lock(&self.inner.queue).index_of(item).is_none() {
-            return Ok(false);
+        {
+            let mut queue = lock(&self.inner.queue);
+            if queue.index_of(item).is_none() {
+                return Ok(false);
+            }
+            queue.current = Some(item);
         }
         self.send(PlayerCommand::Start { item, frame: 0 })?;
         Ok(true)
@@ -276,9 +282,18 @@ impl AudioPlayer {
     pub fn enqueue_all(&self, tracks: impl IntoIterator<Item = impl Into<TrackRef>>) -> io::Result<Vec<QueueItemId>> {
         let items = self.new_items(tracks.into_iter().map(Into::into));
         let ids: Vec<QueueItemId> = items.iter().map(|item| item.id).collect();
-        let idle = self.status().state == PlaybackState::Idle && lock(&self.inner.queue).current.is_none();
-        self.edit(|queue| queue.items.extend(items))?;
-        if idle && let Some(&first) = ids.first() {
+        // Décidé sous le verrou de la file : `play` y a déjà inscrit sa piste, même si le
+        // thread de lecture n'a pas encore traité l'ordre.
+        let start = self.edit(|queue| {
+            let idle = queue.current.is_none();
+            queue.items.extend(items);
+            let first = ids.first().copied().filter(|_| idle);
+            if first.is_some() {
+                queue.current = first;
+            }
+            first
+        })?;
+        if let Some(first) = start {
             self.send(PlayerCommand::Start { item: first, frame: 0 })?;
         }
         Ok(ids)
