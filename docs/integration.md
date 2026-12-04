@@ -329,7 +329,32 @@ player.play(Path::new("radio://exemple.org/flux"))?;
 - une sortie à soi (diffusion réseau, enregistrement) qui reçoit les blocs comme une carte ;
 - ou une enveloppe de `system_opener()` : réserver le périphérique avant de l'ouvrir, écarter un format.
 
-Un refus `ErrorKind::Unsupported` est rattrapé par le lecteur : le DSD est converti en PCM, le multicanal réduit en stéréo, et avec `strict_exclusive` une autre fréquence est essayée puis rééchantillonnée. Une sortie qui n'accepte que le 44,1 kHz stéréo refuse donc simplement le reste.
+Un refus `ErrorKind::Unsupported` est rattrapé par le lecteur : le DSD est converti en PCM, le multicanal réduit en stéréo, et une fréquence refusée fait essayer les autres (la plus proche de la même famille d'abord), puis rééchantillonner. Une sortie qui n'accepte que le 44,1 kHz stéréo refuse donc simplement le reste. Seul le mode exclusif strict se replie ensuite en partagé ; sinon l'erreur remonte.
+
+Une sortie réseau qui garde plusieurs secondes de son d'avance le signale par `AudioOutput::deep_buffer()` : la pause vide alors l'appareil tout de suite, sans fondu ni attente, et la reprise repart de ce qui a été entendu.
+
+### AirPlay
+
+Fonctionnalité `airplay` (active par défaut) : AirPlay 1, celui des AirPort Express, enceintes et amplis AirPlay. Le son part en ALAC 16 bits 44,1 kHz ; le lecteur convertit le reste.
+
+```rust
+let devices = discover_airplay_devices(Duration::from_secs(2))?;   // Bonjour, toutes les interfaces
+let target = AirplayTarget::new(devices[0].clone());
+let player = AudioPlayer::with_output(PlayerOptions::default(), target.opener(), None)?;
+player.play("album/01.flac")?;
+
+// Infos affichées par l'appareil (si `device.display` les annonce).
+target.set_now_playing(NowPlaying { title: "Titre".into(), artist: Some("Artiste".into()), duration_seconds: Some(215.0), ..NowPlaying::default() }, 0.0);
+target.set_position(status.position_seconds);   // après un déplacement ou une reprise
+
+target.close();   // changement de sortie : fin de session tout de suite
+```
+
+- **Découverte.** `discover_airplay_devices_on(attente, &[ip])` interroge des interfaces précises (plusieurs cartes réseau, VPN). Les appareils protégés par mot de passe, ou qui ne prennent pas l'ALAC sur UDP, sont écartés.
+- **Session.** Les clones d'un `AirplayTarget` partagent la même session : elle reste ouverte d'une piste à l'autre (silence entre deux pistes) et se ferme seule après 30 s sans lecture.
+- **Latence.** Environ 2 s entre l'écriture et l'écoute : `played_frames` suit ce que l'appareil joue, la position du lecteur aussi.
+- **Coupure.** Un appareil perdu fait échouer l'écriture (`ConnectionAborted`, avec son nom) dès la requête suivante (pause, affichage, ou maintien de connexion toutes les 10 s) : le lecteur s'arrête et émet `PlayerEvent::Error` avec ce message.
+- **Bit-perfect.** Une source 16 bits stéréo à 44,1 kHz arrive telle quelle ; le reste est converti avec dither si le lecteur l'active.
 
 ## Récapitulatif des valeurs par défaut
 

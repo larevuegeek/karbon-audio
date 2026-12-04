@@ -34,6 +34,7 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
 ## Playback and transcoding
 
 - **Output:** WASAPI exclusive/shared (Windows), ALSA loaded at runtime (Linux, works in headless Docker), CoreAudio (macOS: exclusive through hog mode and a device IOProc, with the nominal rate set and verified and an integer physical format of at least 24 bits; shared through an AudioQueue). Bit-perfect when the device accepts the native format, automatic fallback otherwise. Exclusive mode tries every container (16-bit, 24-bit packed, 24-in-32, 32-bit, float) and, on Windows, the format descriptions USB DAC drivers actually accept (alternate or null channel mask, plain `WAVEFORMATEX`).
+- **AirPlay:** AirPlay 1 (RAOP) output to AirPort Express, AirPlay speakers and receivers: Bonjour discovery, RTSP session, uncompressed ALAC 16-bit 44.1 kHz, AES-128 with the AirPort RSA key exchange, retransmission of lost packets, title, artwork and progress on the device. Written from scratch with no crypto dependency. Pause empties the device at once and resumes from what was actually heard (about 2 s of network buffer); one session carries over from track to track.
 - **DSD:** native DoP output (WASAPI and ALSA, carried in 24-bit packed, 24-in-32 or 32-bit; CoreAudio in exclusive mode, carried in exact 32-bit float to an integer physical format of at least 24 bits), or automatic DSD → PCM conversion when the DAC does not accept the DoP carrier rate (and always in macOS shared mode).
 - **Player:** play, pause, resume, seek, a queue with stable ids (SACD tracks included), repeat modes, gapless transitions. A lock-free ring buffer (10 s by default) sits between a decoding thread and the output thread; the next queued track is opened ahead and read fully into memory (512 MiB budget), so a slow NAS never interrupts playback. Optional ReplayGain (track, album, smart), instant software volume with ramp, and our own resampler (three qualities, up to ≈ 150 dB) when the card refuses a rate in exclusive mode. Quality profiles (`High`, `Medium`, `Low`, `Minimal`, or detected from the machine) set the resampler, buffers and preload in one choice for modest hardware. Neutral settings stay bit-perfect; otherwise TPDF dither.
 - **No gaps, no pops:**
@@ -58,6 +59,7 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 | `transcode` | `transcoder`, `encoder` (FLAC, WAV, AAC), `resampler`, DSD → PCM, `streaming` (HTTP) |
 | `output` | `output`: WASAPI, ALSA, CoreAudio, DoP (the only external dependency, `windows-sys`, is Windows-only) |
 | `player` | `player`: queue, gapless, seek, crossfade (enables `output` and `transcode`) |
+| `airplay` | `output::airplay`: AirPlay 1 discovery and output (enables `output`; no new dependency) |
 | `serde` (off by default) | `Serialize`/`Deserialize` on public data types: player status, events and queue, tags, metadata, library records |
 | `wma` | WMA v1/v2, Pro, Lossless and Voice decoding (from `karbon-audio-lgpl`, LGPL) |
 | `dts` | DTS decoding: Core, DTS-HD and DTS Express (tables from `karbon-audio-lgpl`, LGPL) |

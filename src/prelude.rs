@@ -1,7 +1,7 @@
 //! L'essentiel en un import : `use karbon_audio::prelude::*;`
 //!
 //! Lecture des fichiers (décodage, tags, métadonnées), bibliothèque (scan, fiches), égaliseur,
-//! streaming HTTP et transcodage (`transcode`), lecteur local (`player`).
+//! streaming HTTP et transcodage (`transcode`), lecteur local (`player`), sortie AirPlay (`airplay`).
 
 pub use crate::decoder::{AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, list_audio_tracks, open_audio_decoder, open_audio_track};
 pub use crate::dsp::{EqBand, EqFilter, EqPreset, Equalizer, EqualizerSettings, parse_equalizer_apo, to_equalizer_apo};
@@ -28,3 +28,6 @@ pub use crate::player::{
 };
 #[cfg(feature = "player")]
 pub use crate::decoder::{InputFormat, StreamInput, StreamKind};
+
+#[cfg(feature = "airplay")]
+pub use crate::output::airplay::{AirplayDevice, AirplayDisplay, AirplayEncryption, AirplayTarget, NowPlaying, discover_airplay_devices, discover_airplay_devices_on};

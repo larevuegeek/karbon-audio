@@ -25,6 +25,8 @@ struct MockOutput {
     played: u64,
     recorded: Arc<Mutex<Recorded>>,
     dop: Option<SampleConverter>,
+    /// Trames écrites pas encore entendues (appareil réseau) ; 0 : carte ordinaire.
+    lag: u64,
 }
 
 impl AudioOutput for MockOutput {
@@ -91,10 +93,13 @@ impl AudioOutput for MockOutput {
         Ok(())
     }
     fn played_frames(&self) -> io::Result<u64> {
-        Ok(self.played)
+        Ok(self.played.saturating_sub(self.lag))
     }
     fn latency_frames(&self) -> io::Result<u64> {
-        Ok(0)
+        Ok(self.played.min(self.lag))
+    }
+    fn deep_buffer(&self) -> bool {
+        self.lag > 0
     }
     fn close(&mut self) -> io::Result<()> {
         self.state = OutputState::Closed;
@@ -104,6 +109,11 @@ impl AudioOutput for MockOutput {
 
 /// `dop` : DSD accepté en DoP ; sinon refusé.
 fn mock(rates: Option<Vec<u32>>, dop: bool) -> (OutputOpener, Arc<Mutex<Recorded>>) {
+    mock_with_lag(rates, dop, 0)
+}
+
+/// `lag` : trames écrites avant d'être entendues, comme un appareil AirPlay.
+fn mock_with_lag(rates: Option<Vec<u32>>, dop: bool, lag: u64) -> (OutputOpener, Arc<Mutex<Recorded>>) {
     let recorded = Arc::new(Mutex::new(Recorded::default()));
     let shared = Arc::clone(&recorded);
     let opener: OutputOpener = Arc::new(move |spec: AudioSpec, options: &OutputOptions| -> io::Result<Box<dyn AudioOutput>> {
@@ -128,7 +138,7 @@ fn mock(rates: Option<Vec<u32>>, dop: bool) -> (OutputOpener, Arc<Mutex<Recorded
         };
         let converter = if is_dsd { Some(SampleConverter::new(spec, &format)?) } else { None };
         shared.lock().unwrap().opened.push(format.clone());
-        Ok(Box::new(MockOutput { format, state: OutputState::Stopped, played: 0, recorded: Arc::clone(&shared), dop: converter }))
+        Ok(Box::new(MockOutput { format, state: OutputState::Stopped, played: 0, recorded: Arc::clone(&shared), dop: converter, lag }))
     });
     (opener, recorded)
 }
@@ -316,6 +326,28 @@ fn refused_rate_is_resampled_by_the_player() {
 }
 
 #[test]
+fn a_fixed_rate_output_gets_resampled_sound_without_exclusive_mode() {
+    // Sortie à fréquence imposée (AirPlay : 44,1 kHz seulement), en partagé.
+    let directory = TempDir::new("fixed");
+    let path = wav(&directory.0, "a.wav", 44_100, 3);
+    let (inner, recorded) = mock(None, true);
+    let opener: OutputOpener = Arc::new(move |spec: AudioSpec, options: &OutputOptions| {
+        if spec.sample_rate != 48_000 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "48 kHz seulement"));
+        }
+        inner(spec, options)
+    });
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
+    let recorded = recorded.lock().unwrap();
+    assert!(!recorded.opened.is_empty() && recorded.opened.iter().all(|format| format.sample_rate == 48_000));
+    let frames = recorded.samples.first().map_or(0, Vec::len);
+    assert!(frames.abs_diff(48_000) <= 64, "{frames} trames à 48 kHz");
+}
+
+#[test]
 fn volume_and_replay_gain_scale_the_signal() {
     let directory = TempDir::new("gain");
     let path = wav(&directory.0, "a.wav", 20_000, 4);
@@ -419,6 +451,61 @@ fn pcm_pause_fades_out_and_back_without_losing_samples() {
     let changed = audio.iter().zip(&reference[0]).filter(|(value, sample)| value != sample).count();
     assert!(changed <= 2 * fade + 2, "{changed} échantillons modifiés");
     assert!(recorded.samples[0].contains(&0.0), "silence pendant la pause");
+}
+
+#[test]
+fn deep_buffer_pause_resumes_from_what_was_heard() {
+    let directory = TempDir::new("deep-pause");
+    let path = wav(&directory.0, "a.wav", 88_200, 9);
+    let reference = decoded(&path);
+    // Appareil qui joue 0,5 s après réception.
+    let (opener, recorded) = mock_with_lag(None, true, 22_050);
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    std::thread::sleep(Duration::from_millis(40));
+    let started = Instant::now();
+    player.pause().unwrap();
+    while player.status().state != PlaybackState::Paused {
+        assert!(started.elapsed() < Duration::from_millis(200), "la pause attend que le tampon soit joué");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let heard = player.status().position_seconds;
+    assert!(recorded.lock().unwrap().flushes >= 1, "tampon vidé aussitôt");
+    // Déplacement pendant la pause : la reprise partira de là.
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(player.status().position_seconds, heard, "position figée pendant la pause");
+    player.seek(1.25).unwrap();
+    while player.status().position_seconds != 1.25 {
+        assert!(started.elapsed() < Duration::from_secs(2), "déplacement en pause ignoré");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    player.resume().unwrap();
+    let seen = until_finished(&events);
+    assert!(started_paths(&seen).is_empty(), "reprise sans nouvelle annonce : {seen:?}");
+    check_resumed_at(&recorded.lock().unwrap().samples, &reference, 55_125);
+}
+
+#[test]
+fn deep_buffer_pause_then_resume_keeps_the_heard_position() {
+    let directory = TempDir::new("deep-resume");
+    let path = wav(&directory.0, "a.wav", 88_200, 10);
+    let (opener, recorded) = mock_with_lag(None, true, 22_050);
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    std::thread::sleep(Duration::from_millis(40));
+    player.pause().unwrap();
+    while player.status().state != PlaybackState::Paused {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let heard = (player.status().position_seconds * 44_100.0).round() as usize;
+    assert!(heard > 0 && heard < 88_200, "position entendue {heard}");
+    player.resume().unwrap();
+    until_finished(&events);
+    check_resumed_at(&recorded.lock().unwrap().samples, &decoded(&path), heard);
 }
 
 #[test]

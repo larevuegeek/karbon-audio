@@ -214,6 +214,8 @@ pub(super) struct OutputThread {
     /// Vitesse appliquée à la fin du fondu de sortie en cours (bascule avec ou sans
     /// étirement : le son saute, d'où le fondu).
     pending_speed: Option<f32>,
+    /// Pause d'une sortie à tampon profond : (entrée, trame entendue, fréquence) d'où repartir.
+    resume_at: Option<(QueueItemId, u64, u32)>,
 }
 
 impl OutputThread {
@@ -270,6 +272,7 @@ impl OutputThread {
             speed,
             stretch: None,
             pending_speed: None,
+            resume_at: None,
         }
     }
 
@@ -351,6 +354,12 @@ impl OutputThread {
                     return Ok(());
                 }
                 let seconds = seconds.max(0.0);
+                // En pause sur un tampon profond : la reprise partira de là.
+                if let Some((_, frame, rate)) = self.resume_at.as_mut().filter(|(_, _, rate)| *rate > 0) {
+                    *frame = (seconds * f64::from(*rate)) as u64;
+                    self.publish(|status| status.position_seconds = seconds);
+                    return Ok(());
+                }
                 let target = self.timeline.segments.front().map(|segment| (segment.track.item, segment.track.spec.sample_rate)).or_else(|| self.last_start.map(|(item, _)| (item, 0)));
                 if let Some((item, rate)) = target {
                     if rate == 0 {
@@ -488,7 +497,8 @@ impl OutputThread {
     /// Exécute `action` tout de suite, ou après un fondu de sortie (anti-pop).
     fn request(&mut self, action: Deferred) -> io::Result<()> {
         let playing = self.output.as_ref().is_some_and(|output| output.state() == OutputState::Playing) && !self.paused;
-        if !self.options.anti_pop || !playing {
+        // Tampon profond : le fondu ne s'entendrait qu'après lui, on vide tout de suite.
+        if !self.options.anti_pop || !playing || self.is_deep() {
             return self.execute(action);
         }
         match &mut self.quiesce {
@@ -514,11 +524,15 @@ impl OutputThread {
 
     fn execute(&mut self, action: Deferred) -> io::Result<()> {
         self.quiesce = Quiesce::None;
+        if action != Deferred::Pause {
+            self.resume_at = None;
+        }
         // Le son repart ou s'arrête : la vitesse attendue s'applique sans fondu.
         if let Some(speed) = self.pending_speed.take() {
             self.apply_speed(speed);
         }
         match action {
+            Deferred::Pause if self.is_deep() => self.deep_pause()?,
             Deferred::Pause => {
                 self.paused = true;
                 if !self.options.anti_pop
@@ -570,6 +584,9 @@ impl OutputThread {
     fn resume(&mut self) -> io::Result<()> {
         if !self.paused {
             return Ok(());
+        }
+        if let Some((item, frame, _)) = self.resume_at.take() {
+            return self.execute(Deferred::Start { item, frame, heard: true });
         }
         self.paused = false;
         if self.hard_paused {
@@ -631,6 +648,38 @@ impl OutputThread {
         // File libre pleine (ne devrait pas arriver) : le bloc est simplement libéré.
         let _ = self.free.push(chunk);
         self.ring.wake_decoder();
+    }
+
+    /// Pause d'une sortie à tampon profond : ce qui est en vol est jeté, la position
+    /// entendue est retenue, le décodage s'arrête ; la reprise relance la lecture de là.
+    fn deep_pause(&mut self) -> io::Result<()> {
+        let heard = match self.timeline.segments.front() {
+            Some(segment) => Some((segment.track.item, self.heard_frame(), segment.track.spec.sample_rate)),
+            None => self.last_start.map(|(item, frame)| (item, frame, 0)),
+        };
+        let generation = self.next_generation();
+        self.send(DecodeCommand::Stop { generation });
+        if let Some(output) = self.output.as_mut() {
+            output.flush()?;
+        }
+        self.equalizer.reset();
+        self.reset_stretch();
+        self.timeline = Timeline::new(self.timeline.ratio.max(1));
+        self.resume_at = heard;
+        self.paused = true;
+        self.hard_paused = true;
+        let position = heard.filter(|(_, _, rate)| *rate > 0).map(|(_, frame, rate)| frame as f64 / f64::from(rate));
+        self.publish(|status| {
+            status.state = PlaybackState::Paused;
+            if let Some(position) = position {
+                status.position_seconds = position;
+            }
+        });
+        Ok(())
+    }
+
+    fn is_deep(&self) -> bool {
+        self.output.as_ref().is_some_and(|output| output.deep_buffer())
     }
 
     fn is_dop(&self) -> bool {
@@ -993,7 +1042,8 @@ impl OutputThread {
         Ok(true)
     }
 
-    /// Ouvre la sortie ; en exclusif, cherche une fréquence acceptée si la native est refusée.
+    /// Ouvre la sortie ; une fréquence refusée (`Unsupported`, en exclusif strict ou par une
+    /// sortie à fréquence fixe comme AirPlay) fait chercher une fréquence acceptée.
     fn open_output(&mut self, spec: AudioSpec) -> io::Result<Opened> {
         let mut strict = self.options.output.clone();
         strict.strict_exclusive = self.options.output.exclusive;
@@ -1006,12 +1056,15 @@ impl OutputThread {
                 let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
                 Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), ..OutputPlan::default() }, None))
             }
-            Err(error) if strict.strict_exclusive && error.kind() == io::ErrorKind::Unsupported => {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 for rate in candidate_rates(spec.sample_rate) {
                     let converted = AudioSpec { sample_rate: rate, format: SampleFormat::Float, ..spec };
                     if let Ok(output) = (self.opener)(converted, &strict) {
                         return Ok(Opened::Renegotiate(OutputPlan { rate: Some(rate), ..OutputPlan::default() }, Some((converted, output))));
                     }
+                }
+                if !strict.strict_exclusive {
+                    return Err(error);
                 }
                 // Aucune fréquence acceptée en exclusif : repli partagé (conversion système).
                 Ok(Opened::Ready((self.opener)(spec, &self.options.output)?))
@@ -1056,6 +1109,7 @@ impl OutputThread {
         self.quiesce = Quiesce::None;
         self.last_start = None;
         self.pending_seek = None;
+        self.resume_at = None;
         self.timeline = Timeline::default();
         self.gain = self.volume;
         self.ramp = None;

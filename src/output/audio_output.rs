@@ -174,6 +174,13 @@ pub trait AudioOutput: Send {
 
     /// Libère le périphérique ; l'objet devient inutilisable (`Drop` le fait aussi).
     fn close(&mut self) -> io::Result<()>;
+
+    /// Tampon de plusieurs secondes (appareil réseau) : pause, déplacement et arrêt le
+    /// vident aussitôt au lieu d'attendre qu'il soit joué, et la reprise repart de la
+    /// position entendue.
+    fn deep_buffer(&self) -> bool {
+        false
+    }
 }
 
 /// Erreur « la sortie ne sait pas lire ce flux » : l'appelant choisit un autre chemin.

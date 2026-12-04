@@ -1,4 +1,6 @@
 //! Lecture sur carte son : contrat commun, conversions de formats et un backend par système.
+#[cfg(feature = "airplay")]
+pub mod airplay;
 mod audio_output;
 // Décisions et rendu temps réel de la sortie CoreAudio exclusive : purs, testés partout.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

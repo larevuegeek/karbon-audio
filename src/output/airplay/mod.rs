@@ -1,0 +1,13 @@
+//! Sortie AirPlay 1 (RAOP) : découverte Bonjour, session RTSP, ALAC 16 bits 44,1 kHz,
+//! chiffrement AES/RSA des AirPort.
+mod airplay_alac;
+mod airplay_crypto;
+mod airplay_device;
+mod airplay_mdns;
+mod airplay_output;
+mod airplay_rtsp;
+mod airplay_session;
+
+pub use airplay_device::{AirplayDevice, AirplayDisplay, AirplayEncryption, discover_airplay_devices, discover_airplay_devices_on};
+pub use airplay_output::AirplayTarget;
+pub use airplay_session::NowPlaying;
