@@ -137,14 +137,76 @@ fn ogg_packet(kind: OggKind, index: usize, packet: &[u8], collected: &mut Collec
     }
 }
 
+/// Commentaires du premier flux audio reconnu, assemblés à mesure que les pages arrivent.
+#[derive(Default)]
+pub(crate) struct OggTagCollector {
+    collected: Collected,
+    target: Option<(u32, OggKind)>,
+    partial: Vec<u8>,
+    index: usize,
+    done: bool,
+}
+
+impl OggTagCollector {
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Page d'un autre flux : son contenu n'a pas à être lu.
+    fn ignores(&self, serial: u32) -> bool {
+        self.target.is_some_and(|(wanted, _)| wanted != serial)
+    }
+
+    /// Ajoute une page : début de flux (BOS), continuation, numéro de série, tailles des
+    /// segments et contenu.
+    pub(crate) fn page(&mut self, first: bool, continued: bool, serial: u32, lacing: &[u8], body: &[u8]) {
+        if self.done || self.ignores(serial) {
+            return;
+        }
+        if self.target.is_none() {
+            if !first {
+                // Plus aucun début de flux : aucun flux audio reconnu.
+                self.done = true;
+                return;
+            }
+            match ogg_kind(body) {
+                Some(kind) => self.target = Some((serial, kind)),
+                None => return,
+            }
+        }
+        let Some((_, kind)) = self.target else { return };
+        if !continued {
+            self.partial.clear();
+        }
+        let mut start = 0;
+        for &size in lacing {
+            let end = (start + usize::from(size)).min(body.len());
+            self.partial.extend_from_slice(&body[start..end]);
+            start = end;
+            if size < 255 {
+                let packet = std::mem::take(&mut self.partial);
+                if ogg_packet(kind, self.index, &packet, &mut self.collected) {
+                    self.done = true;
+                    return;
+                }
+                self.index += 1;
+            }
+        }
+        if self.partial.len() > MAX_PACKET {
+            self.done = true;
+        }
+    }
+
+    pub(crate) fn finish(self) -> Tags {
+        self.collected.finish()
+    }
+}
+
 /// Commentaires du premier flux audio d'un fichier Ogg.
 pub(crate) fn read_ogg_tags(source: &mut (impl Read + Seek), start: u64) -> io::Result<Tags> {
-    let mut collected = Collected::default();
-    let mut target: Option<(u32, OggKind)> = None;
-    let mut partial: Vec<u8> = Vec::new();
-    let mut index = 0usize;
+    let mut collector = OggTagCollector::default();
     let mut position = start;
-    'pages: for _ in 0..MAX_PAGES {
+    for _ in 0..MAX_PAGES {
         let mut header = [0u8; 27];
         source.seek(SeekFrom::Start(position))?;
         if source.read_exact(&mut header).is_err() || &header[..4] != b"OggS" {
@@ -156,41 +218,15 @@ pub(crate) fn read_ogg_tags(source: &mut (impl Read + Seek), start: u64) -> io::
         source.read_exact(&mut lacing)?;
         let body_len: usize = lacing.iter().map(|&size| usize::from(size)).sum();
         position += 27 + lacing.len() as u64 + body_len as u64;
-        if target.is_some_and(|(wanted, _)| wanted != serial) {
+        if collector.ignores(serial) {
             continue;
-        }
-        if target.is_none() && flags & 0x02 == 0 {
-            // Plus aucun début de flux : aucun flux audio reconnu.
-            break;
         }
         let mut body = vec![0u8; body_len];
         source.read_exact(&mut body)?;
-        if target.is_none() {
-            match ogg_kind(&body) {
-                Some(kind) => target = Some((serial, kind)),
-                None => continue,
-            }
-        }
-        let (_, kind) = target.unwrap();
-        if flags & 0x01 == 0 {
-            partial.clear();
-        }
-        let mut start = 0;
-        for &size in &lacing {
-            let end = start + usize::from(size);
-            partial.extend_from_slice(&body[start..end]);
-            start = end;
-            if size < 255 {
-                let packet = std::mem::take(&mut partial);
-                if ogg_packet(kind, index, &packet, &mut collected) {
-                    break 'pages;
-                }
-                index += 1;
-            }
-        }
-        if partial.len() > MAX_PACKET {
+        collector.page(flags & 0x02 != 0, flags & 0x01 != 0, serial, &lacing, &body);
+        if collector.is_done() {
             break;
         }
     }
-    Ok(collected.finish())
+    Ok(collector.finish())
 }

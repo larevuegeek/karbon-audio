@@ -152,6 +152,26 @@ pub fn choose_physical_format(
         })
 }
 
+/// Un format physique stéréo, mixable, couvre `rate` avec ce conteneur : entier de
+/// `valid_bits` sur `bytes` octets, ou Float32. Sert au sondage des capacités.
+pub fn physical_accepts(available: &[RangedFormat], rate: u32, bytes: u32, valid_bits: u32, float: bool) -> bool {
+    let wanted = f64::from(rate);
+    available.iter().any(|ranged| {
+        let format = &ranged.format;
+        let width = format.bytes_per_frame / format.channels_per_frame.max(1);
+        let sample = if float {
+            format.is_float32()
+        } else {
+            format.is_integer() && format.bits_per_channel == valid_bits && width == bytes
+        };
+        sample
+            && format.format_flags & FLAG_IS_NON_MIXABLE == 0
+            && format.channels_per_frame == 2
+            && wanted >= ranged.rate_min - RATE_TOLERANCE
+            && wanted <= ranged.rate_max + RATE_TOLERANCE
+    })
+}
+
 /// Même codage d'échantillon (on ignore la fréquence, réglée à part).
 pub fn same_layout(a: &StreamDescription, b: &StreamDescription) -> bool {
     a.format_id == b.format_id

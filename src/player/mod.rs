@@ -10,9 +10,10 @@ mod player_options;
 mod quality_profile;
 mod sample_chunk;
 mod spsc_queue;
+mod stream_head;
 mod track_source;
 
-pub use audio_player::{AudioPlayer, PlaybackState, PlayerEvent, PlayerStatus};
+pub use audio_player::{AudioPlayer, PlaybackChain, PlaybackState, PlayerEvent, PlayerStatus};
 pub use output_thread::{OutputOpener, system_opener};
 pub use play_queue::{QueueItem, QueueItemId, QueueSnapshot, RepeatMode};
 pub use player_events::{EventSubscription, NextEvent};

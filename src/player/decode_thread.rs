@@ -23,23 +23,27 @@ use crate::decoder::{AudioSpec, SampleFormat};
 use crate::tags::TagKey;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// État partagé entre les deux threads, hors des files.
 pub(super) struct RingState {
     /// Durée d'audio en attente dans la file pleine, en microsecondes.
     pub queued_micros: AtomicU64,
+    /// Fréquence de la sortie partagée ouverte (mixeur du système, en flottant) : une
+    /// piste enchaînée à une autre fréquence y est rééchantillonnée plutôt que de rouvrir
+    /// le périphérique. 0 : sortie exclusive ou fermée.
+    pub shared_rate: AtomicU32,
     pub decode_thread: OnceLock<Thread>,
     pub output_thread: OnceLock<Thread>,
 }
 
 impl RingState {
     pub(super) fn new() -> Self {
-        Self { queued_micros: AtomicU64::new(0), decode_thread: OnceLock::new(), output_thread: OnceLock::new() }
+        Self { queued_micros: AtomicU64::new(0), shared_rate: AtomicU32::new(0), decode_thread: OnceLock::new(), output_thread: OnceLock::new() }
     }
 
     pub(super) fn wake_output(&self) {
@@ -76,6 +80,8 @@ struct Started {
     /// Place de l'entrée dans la file à son début (pour retrouver la suivante si elle est retirée).
     index: usize,
     album: Option<String>,
+    /// Gain d'album retenu (mode Smart : gardé quand on se déplace dans la piste).
+    album_gain: bool,
 }
 
 /// Ouverture anticipée de la piste suivante.
@@ -92,6 +98,9 @@ struct Active {
     album: Option<String>,
     /// Position de la prochaine trame (trames jouées).
     position: u64,
+    /// Erreurs de lecture d'affilée, et moment de rouvrir la piste après la dernière.
+    failures: usize,
+    retry_at: Option<Instant>,
 }
 
 /// Fondu en cours : la piste suivante, mélangée à la fin de la courante à partir de la
@@ -109,6 +118,9 @@ struct Fade {
 const CHUNK_MILLIS: u32 = 50;
 /// Lectures commencées dont on garde la trace.
 const HISTORY: usize = 64;
+/// Attentes avant de rouvrir une piste dont la lecture a échoué (NAS qui se réveille,
+/// réseau coupé) ; au-delà, la piste s'arrête là et la suivante prend le relais.
+const RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
 
 pub(super) struct DecodeThread {
     commands: Receiver<DecodeCommand>,
@@ -247,6 +259,11 @@ impl DecodeThread {
                 std::thread::park_timeout(Duration::from_millis(20));
                 continue;
             }
+            let retry_at = self.current.as_ref().and_then(|active| active.retry_at);
+            if let Some(wait) = retry_at.map(|at| at.saturating_duration_since(Instant::now())).filter(|wait| !wait.is_zero()) {
+                std::thread::park_timeout(wait.min(Duration::from_millis(20)));
+                continue;
+            }
             self.decode_step();
         }
     }
@@ -272,6 +289,7 @@ impl DecodeThread {
         chunk.epoch = self.epoch;
         chunk.track = None;
         chunk.frames = 0;
+        chunk.tags = None;
         if self.push(chunk).is_ok() {
             self.end_sent = true;
         }
@@ -290,9 +308,13 @@ impl DecodeThread {
             Some(chunk) => chunk,
             None => self.new_chunk(&active),
         };
+        let reopened = match active.retry_at.take() {
+            Some(_) => self.reopen(&mut active),
+            None => Ok(()),
+        };
         let before = chunk.frames;
         let first_frame = active.position;
-        let result = active.source.fill(&mut chunk);
+        let result = reopened.and_then(|()| active.source.fill(&mut chunk));
         let added = chunk.frames - before;
         active.position += added as u64;
         if self.fade.is_some() {
@@ -300,9 +322,16 @@ impl DecodeThread {
         }
         match result {
             Ok(true) => {
+                active.failures = 0;
                 self.chunk = Some(chunk);
                 self.current = Some(active);
                 self.maybe_start_fade();
+            }
+            Err(error) if retryable(&active, &error) => {
+                active.retry_at = Some(Instant::now() + RETRY_DELAYS[active.failures]);
+                active.failures += 1;
+                self.chunk = Some(chunk);
+                self.current = Some(active);
             }
             Ok(false) | Err(_) => {
                 if let Err(error) = &result {
@@ -321,6 +350,14 @@ impl DecodeThread {
                 }
             }
         }
+    }
+
+    /// Rouvre la piste après une erreur de lecture, à la trame où elle s'était arrêtée.
+    fn reopen(&self, active: &mut Active) -> io::Result<()> {
+        let entry = lock(&self.queue).items.iter().find(|entry| entry.id == active.item).cloned();
+        let entry = entry.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Entrée retirée de la file"))?;
+        let prepared = prepare_track(&entry.path, entry.track, 0, self.sources.as_ref())?;
+        active.source.reopen(prepared)
     }
 
     /// Après la piste `active` : la suivante de la file (ou la fin).
@@ -421,36 +458,43 @@ impl DecodeThread {
     fn make_active(&mut self, prepared: PreparedTrack, item: &QueueItem, previous_album: Option<&str>) -> io::Result<Active> {
         let source_spec = prepared.decoder.spec();
         let album = prepared.tags.get(&TagKey::Album).map(str::to_string);
-        let gain = self.gain_db(&prepared, album.as_deref(), previous_album);
+        let album_gain = self.album_gain(album.as_deref(), previous_album);
+        let gain = (self.options.replay_gain.mode != ReplayGainMode::Off).then(|| replay_gain_db(&prepared.tags, album_gain, &self.options.replay_gain)).flatten();
         let plan = self.plans.iter().find(|(spec, _)| *spec == source_spec).map(|(_, plan)| *plan).unwrap_or_default();
         let pcm = source_spec.format != SampleFormat::Dsd;
         let crossfade = self.options.crossfade.is_some() && pcm;
-        let fixed_rate = self.options.output_rate.or(if crossfade { self.stream_rate } else { None });
+        // Fondu ou sortie partagée ouverte au débit du flux : la piste suit ce débit.
+        let shared = self.stream_rate.is_some_and(|rate| rate == self.ring.shared_rate.load(Ordering::Relaxed));
+        let fixed_rate = self.options.output_rate.or(if crossfade || (shared && pcm) { self.stream_rate } else { None });
         let instance = self.next_instance;
         self.next_instance += 1;
         self.current_preloaded = prepared.preloaded;
         let source = TrackSource::new(instance, item.id, prepared, plan, fixed_rate, gain, self.options.resampler_quality, crossfade)?;
-        if crossfade {
+        if pcm {
             self.stream_rate = Some(source.info.spec.sample_rate);
         }
         let index = self.index_of(item.id);
-        self.history.push_back(Started { instance, item: item.id, index, album: album.clone() });
+        self.history.push_back(Started { instance, item: item.id, index, album: album.clone(), album_gain });
         while self.history.len() > HISTORY {
             self.history.pop_front();
         }
-        Ok(Active { source, item: item.id, index, album, position: 0 })
+        Ok(Active { source, item: item.id, index, album, position: 0, failures: 0, retry_at: None })
     }
 
-    fn gain_db(&self, prepared: &PreparedTrack, album: Option<&str>, previous_album: Option<&str>) -> Option<f32> {
-        let settings = &self.options.replay_gain;
-        let use_album = match settings.mode {
-            ReplayGainMode::Off => return None,
-            ReplayGainMode::Track => false,
+    /// Gain d'album plutôt que de piste.
+    fn album_gain(&self, album: Option<&str>, previous_album: Option<&str>) -> bool {
+        match self.options.replay_gain.mode {
+            ReplayGainMode::Off | ReplayGainMode::Track => false,
             ReplayGainMode::Album => true,
             // Même album que la piste précédente : écoute d'un album en entier.
             ReplayGainMode::Smart => album.is_some() && previous_album == album,
-        };
-        replay_gain_db(&prepared.tags, use_album, settings)
+        }
+    }
+
+    /// Album qui précédait la dernière lecture de `item`, quand elle avait pris le gain
+    /// d'album : une reprise ou un déplacement garde le même niveau.
+    fn album_before(&self, item: QueueItemId) -> Option<String> {
+        self.history.iter().rev().find(|started| started.item == item).filter(|started| started.album_gain).and_then(|started| started.album.clone())
     }
 
     /// Ouvre en tâche de fond l'entrée qui suit la piste courante.
@@ -580,7 +624,7 @@ impl DecodeThread {
         let consumed = next.position - leftover as u64;
         let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
         chunk.reset(self.generation, self.epoch, &next.source.info, consumed);
-        chunk.append_float(&fade.buffer);
+        chunk.append_float(&fade.buffer, &[]);
         next.position = consumed + leftover as u64;
         // Le bloc de fin de la précédente part d'abord.
         if let Some(previous) = self.chunk.take() {
@@ -637,7 +681,8 @@ impl DecodeThread {
                                 self.plans.retain(|(known, _)| *known != spec);
                                 self.plans.push((spec, plan.merged(previous)));
                             }
-                            self.open(prepared, &entry, frame, None)
+                            let previous = self.album_before(entry.id);
+                            self.open(prepared, &entry, frame, previous.as_deref())
                         });
                         if let Err(error) = result {
                             self.error(entry.id, &entry.path, &error);
@@ -710,4 +755,14 @@ impl DecodeThread {
         }
         self.end_sent = false;
     }
+}
+
+/// Erreur de lecture qu'une réouverture peut surmonter : ni fichier abîmé, ni format
+/// inconnu, ni flux en direct, ni piste déjà en mémoire.
+fn retryable(active: &Active, error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, UnexpectedEof, Unsupported};
+    !active.source.info.live
+        && active.source.preloaded() == 0
+        && active.failures < RETRY_DELAYS.len()
+        && !matches!(error.kind(), InvalidData | InvalidInput | OutOfMemory | UnexpectedEof | Unsupported)
 }

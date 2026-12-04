@@ -14,6 +14,7 @@ use super::mpeg4::Mpeg4Decoder;
 use super::mpeg_audio::MpegAudioDecoder;
 use super::musepack::MusepackDecoder;
 use super::ogg::open_ogg_decoder;
+use super::adpcm::AdpcmDecoder;
 use super::pcm::PcmDecoder;
 use super::sacd::SacdDecoder;
 use super::tta::TtaDecoder;
@@ -51,16 +52,25 @@ pub fn open_audio_decoder(
 
 /// Même choix depuis une source quelconque (fichier, partage réseau, tampon en mémoire).
 pub fn open_audio_decoder_from(
-    mut source: Box<dyn ReadSeek>,
+    source: Box<dyn ReadSeek>,
     options: DecoderOptions,
 ) -> io::Result<Box<dyn AudioDecoder>> {
+    open_analysed_decoder(source, options).map(|(decoder, _)| decoder)
+}
+
+/// Décodeur et codec reconnu à l'analyse de l'en-tête.
+pub(crate) fn open_analysed_decoder(
+    mut source: Box<dyn ReadSeek>,
+    options: DecoderOptions,
+) -> io::Result<(Box<dyn AudioDecoder>, AudioCodec)> {
     let analysis = read_audio_analysis_from(&mut source)?;
     source.seek(SeekFrom::Start(0))?;
     let format = match analysis.format {
         AudioFormatResult::Detected(format) | AudioFormatResult::Candidate(format) => format,
         _ => return Err(unsupported("Format audio non reconnu")),
     };
-    match (format, analysis.codec) {
+    let codec = analysis.codec;
+    let decoder: io::Result<Box<dyn AudioDecoder>> = match (format, codec) {
         (AudioFileFormat::RawFlac, AudioCodec::Flac) => Ok(Box::new(FlacDecoder::from_raw_frames(source)?)),
         (AudioFileFormat::Ape, AudioCodec::Ape) => Ok(Box::new(ApeDecoder::from_source(source)?)),
         (AudioFileFormat::WavPack, AudioCodec::WavPack) => Ok(Box::new(WavPackDecoder::from_source(source)?)),
@@ -83,6 +93,7 @@ pub fn open_audio_decoder_from(
         #[cfg(not(feature = "wma"))]
         (_, AudioCodec::Wma) => Err(unsupported(WMA_DISABLED)),
         (AudioFileFormat::Flac, AudioCodec::Flac) => Ok(Box::new(FlacDecoder::from_source(source)?)),
+        (AudioFileFormat::Wave, AudioCodec::Adpcm) => Ok(Box::new(AdpcmDecoder::from_wave(source)?)),
         (AudioFileFormat::Wave, AudioCodec::Pcm | AudioCodec::G711Alaw | AudioCodec::G711Mulaw) => {
             let layout = read_wave_layout(&mut source)?;
             Ok(Box::new(PcmDecoder::new(source, layout)?))
@@ -145,5 +156,6 @@ pub fn open_audio_decoder_from(
             Ok(Box::new(DsdDecoder::new(source, layout)?))
         }
         _ => Err(unsupported("Décodage de ce format ou codec non pris en charge")),
-    }
+    };
+    Ok((decoder?, codec))
 }

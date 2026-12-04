@@ -3,7 +3,7 @@
 
 use super::dsd_to_pcm::DsdToPcm;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioPlanes, AudioSpec, SampleFormat};
-use crate::resampler::AudioResampler;
+use crate::resampler::{AudioResampler, ResamplerQuality};
 use std::io;
 
 pub struct DsdPcmDecoder {
@@ -12,6 +12,7 @@ pub struct DsdPcmDecoder {
     channels: usize,
     converter: DsdToPcm,
     resampler: AudioResampler,
+    quality: ResamplerQuality,
     spec: AudioSpec,
     intermediate: Vec<Vec<f32>>,
     planes: Vec<Vec<f32>>,
@@ -26,19 +27,25 @@ impl DsdPcmDecoder {
 
     /// `sample_rate` : fréquence PCM rendue (176 400 Hz conseillé pour du DSD64).
     pub fn new(inner: Box<dyn AudioDecoder>, sample_rate: u32) -> io::Result<Self> {
+        Self::with_quality(inner, sample_rate, ResamplerQuality::Fast)
+    }
+
+    /// Même conversion, le passage de 352,8 kHz à `sample_rate` fait à la qualité voulue.
+    pub fn with_quality(inner: Box<dyn AudioDecoder>, sample_rate: u32, quality: ResamplerQuality) -> io::Result<Self> {
         let source = inner.spec();
         if source.format != SampleFormat::Dsd {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Source DSD attendue"));
         }
         let channels = usize::from(source.channels);
         let converter = DsdToPcm::new(source.sample_rate, channels)?;
-        let resampler = AudioResampler::new(converter.output_rate(), sample_rate, channels);
+        let resampler = AudioResampler::with_quality(converter.output_rate(), sample_rate, channels, quality);
         Ok(Self {
             inner,
             dsd_rate: source.sample_rate,
             channels,
             converter,
             resampler,
+            quality,
             spec: AudioSpec {
                 sample_rate,
                 channels: source.channels,
@@ -102,7 +109,7 @@ impl AudioDecoder for DsdPcmDecoder {
         let reached = self.inner.seek(bits)?;
         // Filtres repartis de zéro : le bruit d'amorçage dure quelques dixièmes de milliseconde.
         self.converter = DsdToPcm::new(self.dsd_rate, self.channels)?;
-        self.resampler = AudioResampler::new(self.converter.output_rate(), self.spec.sample_rate, self.channels);
+        self.resampler = AudioResampler::with_quality(self.converter.output_rate(), self.spec.sample_rate, self.channels, self.quality);
         self.finished = false;
         Ok(reached * u64::from(self.spec.sample_rate) / u64::from(self.dsd_rate))
     }

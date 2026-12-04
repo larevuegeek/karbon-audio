@@ -179,6 +179,18 @@ player.set_repeat(RepeatMode::All)?;
 
 **Sortie.** `OutputOptions::device_id` accepte l'identifiant donné par `list_output_devices()`, le nom exact (sans casse), le numéro dans la liste, un morceau de nom qui ne désigne qu'une sortie, ou un nom enregistré sous la forme « Nom (Fabricant) » (celle de CPAL). Une sortie introuvable (débranchée, renommée) n'arrête pas la lecture : la sortie par défaut prend le relais, et `HardwareFormat::note` le signale (« sortie « … » introuvable, sortie par défaut »). `find_output_device` fait la même recherche sur une liste, pour l'interface.
 
+**Sortie perdue.** Une sortie qui cesse de répondre en pleine lecture (DAC débranché, casque éteint) est refermée, l'événement `OutputLost` est émis, et la lecture reprend là où on l'entendait : sur la même sortie si elle est revenue, sinon sur celle par défaut. En pause, la reprise attend `resume()`. Après trois pannes en 30 s, l'erreur remonte (`Error`) et la lecture s'arrête.
+
+**Canaux.** Une carte qui refuse le mono le reçoit sur ses deux premières voies ; une sortie HDMI qui n'ouvre en exclusif que 6 ou 8 canaux reçoit la stéréo sur ses deux premières voies, les autres en silence. Les échantillons restent intacts (bit-perfect), et `status().chain.expanded_to` donne le nombre de canaux ouverts. Ces formats plus larges ne sont essayés que si la carte refuse le format d'origine.
+
+**Mode partagé.** En partagé (mélangeur du système, en flottant), la sortie reste ouverte d'une piste à l'autre : un changement de profondeur ne la rouvre pas, et une piste à une autre fréquence est rééchantillonnée vers celle de la sortie ouverte, sans coupure. En exclusif, chaque format natif rouvre la carte, pour rester bit-perfect.
+
+**Capacités d'une sortie.** `device_capabilities(device_id)` interroge une sortie sans la garder ouverte : fréquences et profondeurs acceptées en exclusif, flottant, fréquences DoP (DSD64 à DSD256) et format du mélangeur partagé. Sous Linux, seuls les périphériques `hw:` sont interrogés ; les autres rendent des capacités vides. `karbon-audio --list-devices` les affiche.
+
+**Erreurs de lecture.** Une erreur de lecture passagère (partage réseau qui décroche) rouvre le fichier jusqu'à trois fois, après 0,5, 1 puis 2 s, et reprend à l'échantillon où la lecture s'était arrêtée, sans nouvel événement `TrackStarted`. Un fichier corrompu, un flux en direct ou une piste déjà chargée en mémoire ne sont pas réessayés. Au-delà, l'erreur remonte et la piste suivante est jouée.
+
+**ReplayGain.** `replay_gain.mode` choisit le gain de la piste, de l'album, ou `Smart` : l'album quand la piste précédente vient du même album, choix gardé après un déplacement. Un gain absent est remplacé par l'autre (album ↔ piste). Un fichier sans aucun gain reçoit `fallback_db` seul, sans préampli. Tout gain est borné entre −40 et +12 dB ; les valeurs écrites avec une virgule (« -6,5 dB ») sont lues, et une crête nulle ou négative est ignorée.
+
 **Déplacement.** `seek` se fait dans la piste déjà ouverte, sans relire le fichier, y compris dans la piste entendue quand le décodage est déjà passé à la suivante. Un MP3 se déplace à l'échantillon près autour de ce qui a déjà été lu ; loin au-delà (plus de 50 s environ), il saute à la position estimée par la table Xing ou le débit, comme le déplacement approximatif de Symphonia. La position annoncée est alors estimée : à quelques dixièmes de seconde près avec une table Xing ou un débit constant, moins précise pour un débit variable sans table.
 
 **Poignée partagée.** `AudioPlayer` est `Clone + Send + Sync` : chaque clone pilote le même lecteur. On le range dans l'état partagé du serveur (`State<AudioPlayer>`) sans `Mutex`. Les threads s'arrêtent quand le dernier clone disparaît.
@@ -195,13 +207,15 @@ Modifier la file pendant la lecture ne coupe pas la piste entendue. Les pistes d
 **État.** `status()` renvoie un `PlayerStatus` :
 
 - état, entrée et chemin en cours ;
-- position et durée en secondes ;
-- formats de la source et du matériel ;
+- position et durée en secondes (durée estimée quand le fichier ne l'annonce pas : MP3 sans en-tête Xing) ;
+- format joué (`source`) et format matériel (`hardware`, avec sa note : repli, conversion) ;
+- `chain` : ce que le lecteur fait du son, pour un écran « chaîne audio » — codec, format décodé, DSD converti en PCM, réduction stéréo, fréquence d'origine si rééchantillonné, gain ReplayGain appliqué ;
+- `stream_tags` : tags portés par le flux entendu (radio Ogg chaînée), `None` pour un fichier ;
 - secondes en tampon, volume et dernière erreur.
 
 La position suit l'horloge de la carte, latence comprise.
 
-**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished` et `Error`. Ils se lisent de trois façons :
+**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished`, `Error`, `OutputLost` et `TagsChanged` (radio Ogg chaînée, voir plus bas). `PlayerEvent`, `PlayerStatus` et `PlaybackChain` sont `#[non_exhaustive]` : un `match` garde un cas `_`, et de nouveaux champs ou événements pourront s'ajouter sans casser l'intégration. Les événements se lisent de trois façons :
 
 ```rust
 let mut events = player.subscribe();
@@ -323,8 +337,10 @@ player.play(Path::new("radio://exemple.org/flux"))?;
 - **Formats.** MP3, AAC en trames ADTS, Ogg (Vorbis, Opus, FLAC) et FLAC ; un fichier progressif d'un autre format (MP4, WAV…) passe par le choix habituel.
 - **Lecture.** Petites lectures de 4 Kio, jamais la fin du fichier lue d'avance (tags de fin, index, durée d'un Ogg). Un flux MP3 ou ADTS pris en cours de route se cale sur la trame suivante ; il faut alors annoncer son format.
 - **Direct.** `StreamKind::Live` : pas de durée, un déplacement est ignoré. La source doit permettre de revenir sur ce qu'elle vient de rendre (lecture des en-têtes) ; un saut en avant qu'elle refuse est fait en lisant.
-- **Progressif.** `StreamKind::Progressive { len }` : la longueur annoncée tient lieu de taille du fichier, la durée et le déplacement fonctionnent comme sur un fichier.
-- Les tags ne sont pas lus sur ces sources (ReplayGain compris) : l'application les connaît par ailleurs.
+- **Progressif.** `StreamKind::Progressive { len }` : la longueur annoncée tient lieu de taille du fichier, la durée et le déplacement fonctionnent comme sur un fichier. Sans longueur, un déplacement en Ogg ou en FLAC parcourt le fichier depuis le début au lieu d'attendre sa fin.
+- **Ogg chaîné.** Une radio Ogg qui ouvre un nouveau flux à chaque morceau (Icecast) est lue d'un maillon à l'autre, tant que la fréquence et les canaux ne changent pas ; un changement de format termine le flux. Un fichier Ogg chaîné s'arrête au premier maillon, comme avec Symphonia.
+- **Morceau en cours.** Sur une radio Ogg en direct, les commentaires Vorbis, Opus ou FLAC de chaque maillon (titre, artiste…) sont annoncés par `PlayerEvent::TagsChanged { item, path, tags }` au moment où le morceau s'entend, latence de la carte comprise, et gardés dans `status().stream_tags`. Le premier morceau est annoncé aussi. Hors du lecteur, `AudioDecoder::take_stream_tags` les rend avec le premier bloc qu'ils concernent.
+- **Tags.** Ceux d'un fichier progressif sont lus dans ses 256 premiers Kio (ReplayGain compris), qui sont ensuite relus de la mémoire. Ceux d'un flux en direct ne sont pas lus : l'application les connaît par ailleurs.
 
 ### Sortie fournie par l'application
 
@@ -366,7 +382,7 @@ target.close();   // changement de sortie : fin de session tout de suite
 | --- | --- |
 | `buffer_seconds` | 10 s décodées d'avance |
 | `preload_bytes` | 512 Mio : la piste suivante est lue en mémoire si elle tient dedans |
-| `resampler_quality` | `High` (≈ 137 dB), seulement si la carte refuse la fréquence |
+| `resampler_quality` | `High` (≈ 137 dB), seulement si la carte refuse la fréquence ; vaut aussi pour la conversion DSD → PCM |
 | `replay_gain` | désactivé |
 | `volume` | 1,0 (bit-perfect) |
 | `crossfade` | désactivé ; 5 s, sauf même album, quand on l'active |

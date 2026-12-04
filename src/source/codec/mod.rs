@@ -27,6 +27,8 @@ pub enum AudioCodec {
     G711Alaw,
     /// G.711 loi µ.
     G711Mulaw,
+    /// ADPCM du WAV (Microsoft, IMA) : 4 bits par échantillon.
+    Adpcm,
     Vorbis,
     Opus,
     Speex,

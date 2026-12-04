@@ -84,6 +84,7 @@ fn codec_label(codec: AudioCodec) -> &'static str {
         AudioCodec::Pcm => "PCM",
         AudioCodec::G711Alaw => "A-law",
         AudioCodec::G711Mulaw => "µ-law",
+        AudioCodec::Adpcm => "ADPCM",
         AudioCodec::Vorbis => "Vorbis",
         AudioCodec::Opus => "Opus",
         AudioCodec::Speex => "Speex",

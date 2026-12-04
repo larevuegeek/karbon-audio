@@ -4,6 +4,7 @@
 use super::ogg_page::{OggPageCheck, OggPageHeader, check_ogg_page};
 use crate::decoder::ReadSeek;
 use crate::decoder::stream_input::STREAM_READ;
+use crate::tags::{OggTagCollector, Tags};
 use std::io::{self, SeekFrom};
 
 /// Lecture séquentielle par tranches de 256 Kio : peu d'appels, adapté aux partages réseau.
@@ -33,6 +34,9 @@ pub(crate) struct OggReader {
     /// Début, dans `buffer`, de la dernière page rendue.
     page_start: usize,
     page_len: usize,
+    /// Commentaires recueillis au passage des pages, et position de la page suivante à
+    /// leur donner (une page relue après un retour en arrière n'est donnée qu'une fois).
+    tags: Option<(OggTagCollector, u64)>,
 }
 
 impl OggReader {
@@ -54,6 +58,7 @@ impl OggReader {
             stream,
             page_start: 0,
             page_len: 0,
+            tags: None,
         };
         reader.reposition(0)?;
         Ok(reader)
@@ -69,6 +74,16 @@ impl OggReader {
 
     pub(crate) fn is_stream(&self) -> bool {
         self.stream
+    }
+
+    /// Recueille les commentaires du premier flux audio des pages lues à partir de maintenant.
+    pub(crate) fn collect_tags(&mut self) {
+        self.tags = Some((OggTagCollector::default(), 0));
+    }
+
+    /// Commentaires recueillis depuis `collect_tags`, qui prend fin.
+    pub(crate) fn take_tags(&mut self) -> Option<Tags> {
+        self.tags.take().map(|(collector, _)| collector.finish())
     }
 
     pub(crate) fn reposition(&mut self, offset: u64) -> io::Result<()> {
@@ -155,6 +170,14 @@ impl OggReader {
                     self.page_start = self.start;
                     self.page_len = header.length;
                     self.start += header.length;
+                    if let Some((collector, next)) = &mut self.tags
+                        && offset >= *next
+                        && !collector.is_done()
+                    {
+                        let bytes = &self.buffer[self.page_start..self.page_start + self.page_len];
+                        collector.page(header.first, header.continued, header.serial, header.lacing(bytes), header.body(bytes));
+                        *next = offset + header.length as u64;
+                    }
                     return Ok(Some(OggPage { header, offset }));
                 }
                 OggPageCheck::Incomplete(_) => {

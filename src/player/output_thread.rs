@@ -26,7 +26,8 @@ use super::spsc_queue::{Consumer, Producer};
 use super::track_source::OutputPlan;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::dsp::TimeStretcher;
-use crate::output::{AudioOutput, OutputOptions, OutputState, open_audio_output};
+use crate::output::{AudioOutput, HardwareFormat, OutputOptions, OutputState, open_audio_output};
+use crate::tags::Tags;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
@@ -57,6 +58,9 @@ const SILENCE_MILLIS: u32 = 10;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// En deçà, « précédente » change de piste ; au-delà, elle revient au début de la piste.
 const PREVIOUS_RESTARTS_AFTER: f64 = 3.0;
+/// Reprises après une sortie perdue, au plus, sur cette durée ; au-delà, l'erreur remonte.
+const MAX_RECOVERIES: usize = 3;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 
 /// Portion du flux écrit appartenant à une piste ; positions en trames écrites depuis le
 /// dernier vidage (silences compris).
@@ -77,6 +81,8 @@ struct Timeline {
     ratio: u64,
     /// Silences écrits (début, longueur) : hors de la position.
     gaps: Vec<(u64, u64)>,
+    /// Tags du flux à annoncer quand la trame écrite à cette position sera entendue.
+    tags: VecDeque<(u64, Arc<TrackInfo>, Arc<Tags>)>,
 }
 
 impl Timeline {
@@ -216,6 +222,8 @@ pub(super) struct OutputThread {
     pending_speed: Option<f32>,
     /// Pause d'une sortie à tampon profond : (entrée, trame entendue, fréquence) d'où repartir.
     resume_at: Option<(QueueItemId, u64, u32)>,
+    /// Instants des dernières reprises après une sortie perdue.
+    recoveries: Vec<Instant>,
 }
 
 impl OutputThread {
@@ -273,6 +281,7 @@ impl OutputThread {
             stretch: None,
             pending_speed: None,
             resume_at: None,
+            recoveries: Vec::new(),
         }
     }
 
@@ -305,12 +314,16 @@ impl OutputThread {
                 if command == PlayerCommand::Shutdown {
                     break;
                 }
-                if let Err(error) = self.handle(command) {
+                if let Err(error) = self.handle(command)
+                    && !self.recover(&error)
+                {
                     self.fail(error);
                 }
                 continue;
             }
-            if let Err(error) = self.step() {
+            if let Err(error) = self.step()
+                && !self.recover(&error)
+            {
                 self.fail(error);
             }
         }
@@ -745,6 +758,9 @@ impl OutputThread {
                 self.recycle(chunk);
                 return Ok(());
             }
+            if let Some(tags) = &chunk.tags {
+                self.timeline.tags.push_back((self.timeline.written, track, Arc::clone(tags)));
+            }
             self.chunk = Some(chunk);
             self.offset = 0;
         }
@@ -983,22 +999,23 @@ impl OutputThread {
 
     /// Sortie prête pour la piste du bloc ; faux si la piste est reprise autrement.
     fn prepare_output(&mut self, track: &Arc<TrackInfo>, chunk: &SampleChunk) -> io::Result<bool> {
-        let reuse = self.output.is_some() && self.output_spec == Some(track.spec);
-        if !reuse {
+        let reuse = match (self.output.as_ref(), self.output_spec) {
+            (Some(output), Some(open)) => open == track.spec || carries(output.format(), open, track.spec),
+            _ => false,
+        };
+        if reuse {
+            self.output_spec = Some(track.spec);
+        } else {
             if self.output.is_some() {
                 // Format différent : jouer la fin de ce qui est écrit, puis rouvrir.
                 self.finish_audible()?;
                 self.release_output();
             }
             match self.open_output(track.spec)? {
-                Opened::Ready(output) => {
-                    self.output = Some(output);
-                    self.output_spec = Some(track.spec);
-                }
+                Opened::Ready(output) => self.set_output(output, track.spec),
                 Opened::Renegotiate(plan, opened) => {
                     if let Some((spec, output)) = opened {
-                        self.output = Some(output);
-                        self.output_spec = Some(spec);
+                        self.set_output(output, spec);
                     }
                     let generation = self.next_generation();
                     self.timeline = Timeline::new(1);
@@ -1026,16 +1043,18 @@ impl OutputThread {
                 if let (Some(hardware), false) = (hardware.clone(), quiet) {
                     self.emit(PlayerEvent::TrackStarted { item: track.item, path: track.path.clone(), hardware, gapless: false });
                 }
-                let (item, path, spec) = (track.item, track.path.clone(), track.spec);
-                let duration = track.total_frames.map(|frames| frames as f64 / f64::from(spec.sample_rate.max(1)));
+                let (item, path, spec, chain) = (track.item, track.path.clone(), track.spec, track.chain.clone());
+                let duration = track.duration_seconds();
                 self.publish(|status| {
                     status.state = PlaybackState::Playing;
                     status.item = Some(item);
                     status.path = Some(path);
                     status.source = Some(spec);
+                    status.chain = Some(chain);
                     status.hardware = hardware;
                     status.duration_seconds = duration;
                     status.position_seconds = chunk.start_frame as f64 / f64::from(spec.sample_rate.max(1));
+                    status.stream_tags = None;
                 });
             }
         }
@@ -1047,30 +1066,44 @@ impl OutputThread {
     fn open_output(&mut self, spec: AudioSpec) -> io::Result<Opened> {
         let mut strict = self.options.output.clone();
         strict.strict_exclusive = self.options.output.exclusive;
-        match (self.opener)(spec, &strict) {
-            Ok(output) => Ok(Opened::Ready(output)),
-            // Multicanal refusé (DAC ou carte stéréo) : réduction en stéréo, en PCM
-            Err(_) if spec.channels > 2 => Ok(Opened::Renegotiate(OutputPlan { stereo: true, ..OutputPlan::default() }, None)),
-            Err(_) if spec.format == SampleFormat::Dsd => {
-                // Ni natif ni DoP : PCM 176,4 kHz (192 kHz pour la famille 48 kHz).
-                let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
-                Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), ..OutputPlan::default() }, None))
-            }
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                for rate in candidate_rates(spec.sample_rate) {
-                    let converted = AudioSpec { sample_rate: rate, format: SampleFormat::Float, ..spec };
-                    if let Ok(output) = (self.opener)(converted, &strict) {
-                        return Ok(Opened::Renegotiate(OutputPlan { rate: Some(rate), ..OutputPlan::default() }, Some((converted, output))));
-                    }
-                }
-                if !strict.strict_exclusive {
-                    return Err(error);
-                }
-                // Aucune fréquence acceptée en exclusif : repli partagé (conversion système).
-                Ok(Opened::Ready((self.opener)(spec, &self.options.output)?))
-            }
-            Err(error) => Err(error),
+        let error = match (self.opener)(spec, &strict) {
+            Ok(output) => return Ok(Opened::Ready(output)),
+            Err(error) => error,
+        };
+        // Multicanal refusé (DAC ou carte stéréo) : réduction en stéréo, en PCM
+        if spec.channels > 2 {
+            return Ok(Opened::Renegotiate(OutputPlan { stereo: true, ..OutputPlan::default() }, None));
         }
+        if spec.format == SampleFormat::Dsd {
+            // Ni natif ni DoP : PCM 176,4 kHz (192 kHz pour la famille 48 kHz).
+            let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
+            return Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), ..OutputPlan::default() }, None));
+        }
+        if error.kind() != io::ErrorKind::Unsupported {
+            return Err(error);
+        }
+        // Nombre de canaux refusé : plus de canaux, mêmes échantillons (bit-perfect gardé).
+        let wider = wider_channels(spec.channels, strict.strict_exclusive);
+        for &channels in &wider {
+            let expanded = AudioSpec { channels, ..spec };
+            if let Ok(output) = (self.opener)(expanded, &strict) {
+                return Ok(Opened::Renegotiate(OutputPlan { channels: Some(channels), ..OutputPlan::default() }, Some((expanded, output))));
+            }
+        }
+        for rate in candidate_rates(spec.sample_rate) {
+            for channels in std::iter::once(spec.channels).chain(wider.iter().copied()) {
+                let converted = AudioSpec { sample_rate: rate, channels, format: SampleFormat::Float };
+                if let Ok(output) = (self.opener)(converted, &strict) {
+                    let plan = OutputPlan { rate: Some(rate), channels: (channels != spec.channels).then_some(channels), ..OutputPlan::default() };
+                    return Ok(Opened::Renegotiate(plan, Some((converted, output))));
+                }
+            }
+        }
+        if !strict.strict_exclusive {
+            return Err(error);
+        }
+        // Aucune fréquence acceptée en exclusif : repli partagé (conversion système).
+        Ok(Opened::Ready((self.opener)(spec, &self.options.output)?))
     }
 
     /// Laisse jouer ce qui est écrit, puis signale la fin des pistes encore audibles.
@@ -1125,12 +1158,58 @@ impl OutputThread {
         });
     }
 
+    fn set_output(&mut self, output: Box<dyn AudioOutput>, spec: AudioSpec) {
+        let shared = if mixes(output.format()) { spec.sample_rate } else { 0 };
+        self.ring.shared_rate.store(shared, Ordering::Relaxed);
+        self.output = Some(output);
+        self.output_spec = Some(spec);
+    }
+
     fn release_output(&mut self) {
         if let Some(mut output) = self.output.take() {
             let _ = output.close();
         }
+        self.ring.shared_rate.store(0, Ordering::Relaxed);
         self.output_spec = None;
         self.silence = None;
+    }
+
+    /// Sortie perdue en pleine lecture (DAC débranché…) : elle est refermée et la lecture
+    /// reprend là où on l'entendait. La sortie se rouvre au premier bloc : la même si elle
+    /// est revenue, sinon celle par défaut. Faux si la panne se répète (l'erreur remonte).
+    fn recover(&mut self, error: &io::Error) -> bool {
+        if self.output.is_none() || !self.active || error.kind() == io::ErrorKind::Unsupported {
+            return false;
+        }
+        let now = Instant::now();
+        self.recoveries.retain(|at| now.duration_since(*at) < RECOVERY_WINDOW);
+        if self.recoveries.len() >= MAX_RECOVERIES {
+            return false;
+        }
+        // La sortie ne donne plus son horloge : dernière position publiée.
+        let position = self.status.lock().unwrap_or_else(PoisonError::into_inner).position_seconds;
+        let heard = match self.timeline.segments.front() {
+            Some(segment) => {
+                let rate = segment.track.spec.sample_rate;
+                let frame = if segment.track.live { 0 } else { (position * f64::from(rate)) as u64 };
+                Some((segment.track.item, frame, rate))
+            }
+            None => self.last_start.map(|(item, frame)| (item, frame, 0)),
+        };
+        let Some((item, frame, rate)) = heard else { return false };
+        self.recoveries.push(now);
+        self.release_output();
+        self.emit(PlayerEvent::OutputLost { message: error.to_string() });
+        if self.paused {
+            // En pause : la reprise repartira de là, sur la sortie rouverte.
+            let generation = self.next_generation();
+            self.send(DecodeCommand::Stop { generation });
+            self.timeline = Timeline::new(1);
+            self.resume_at = Some((item, frame, rate));
+            self.hard_paused = true;
+            return true;
+        }
+        self.execute(Deferred::Start { item, frame, heard: true }).is_ok()
     }
 
     fn fail(&mut self, error: io::Error) {
@@ -1166,8 +1245,8 @@ impl OutputThread {
         let Some(segment) = self.timeline.segments.front() else { return Ok(()) };
         let rate = f64::from(segment.track.spec.sample_rate.max(1));
         let frame = self.timeline.frame_at(segment, played);
-        let (position, duration) = (frame as f64 / rate, segment.track.total_frames.map(|frames| frames as f64 / rate));
-        let (item, path, spec) = (segment.track.item, segment.track.path.clone(), segment.track.spec);
+        let (position, duration) = (frame as f64 / rate, segment.track.duration_seconds());
+        let (item, path, spec, chain) = (segment.track.item, segment.track.path.clone(), segment.track.spec, segment.track.chain.clone());
         let state = if self.paused { PlaybackState::Paused } else { PlaybackState::Playing };
         let buffered = self.ring.queued_micros.load(Ordering::Acquire) as f64 / 1e6;
         self.publish(|status| {
@@ -1175,7 +1254,9 @@ impl OutputThread {
                 status.item = Some(item);
                 status.path = Some(path);
                 status.source = Some(spec);
+                status.chain = Some(chain);
                 status.duration_seconds = duration;
+                status.stream_tags = None;
             }
             status.state = state;
             status.position_seconds = position;
@@ -1184,12 +1265,45 @@ impl OutputThread {
             status.latency_frames = latency;
             status.buffered_seconds = buffered;
         });
+        while self.timeline.tags.front().is_some_and(|(written, ..)| played >= *written) {
+            let Some((_, track, tags)) = self.timeline.tags.pop_front() else { break };
+            let tags = Tags::clone(&tags);
+            let heard = tags.clone();
+            self.publish(|status| status.stream_tags = Some(heard));
+            self.events.publish(PlayerEvent::TagsChanged { item: track.item, path: track.path.clone(), tags });
+        }
         Ok(())
     }
 }
 
 /// Fréquences essayées quand la carte refuse `rate` en exclusif : multiples de la même
 /// famille (44,1 ou 48 kHz) au-dessus, puis en dessous, puis l'autre famille.
+/// Sortie partagée qui reçoit des flottants : le mixeur du système convertit déjà tout,
+/// rien n'y est bit-perfect.
+fn mixes(format: &HardwareFormat) -> bool {
+    !format.exclusive && !format.dop && format.sample.is_float()
+}
+
+/// La sortie ouverte pour `open` reçoit aussi `spec` sans réouverture ni perte : sortie
+/// partagée flottante, même fréquence, mêmes canaux (seule la profondeur change).
+fn carries(format: &HardwareFormat, open: AudioSpec, spec: AudioSpec) -> bool {
+    let pcm = |spec: AudioSpec| spec.format != SampleFormat::Dsd;
+    mixes(format) && pcm(open) && pcm(spec) && open.sample_rate == spec.sample_rate && open.channels == spec.channels
+}
+
+/// Nombres de canaux à essayer quand la sortie refuse ceux du fichier : stéréo pour le
+/// mono ; en exclusif, 7.1 puis 5.1 (HDMI qui n'ouvre que la disposition complète).
+pub(super) fn wider_channels(channels: u16, exclusive: bool) -> Vec<u16> {
+    let mut list = Vec::new();
+    if channels == 1 {
+        list.push(2);
+    }
+    if exclusive && channels <= 2 {
+        list.extend([8, 6]);
+    }
+    list
+}
+
 pub(super) fn candidate_rates(rate: u32) -> Vec<u32> {
     let family_44 = [44_100, 88_200, 176_400, 352_800];
     let family_48 = [48_000, 96_000, 192_000, 384_000];

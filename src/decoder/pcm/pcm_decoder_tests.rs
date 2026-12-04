@@ -157,3 +157,28 @@ fn converts_aiff_extended_sample_rates() {
         );
     }
 }
+
+#[test]
+fn tolerates_sloppy_wave_headers() {
+    // 20 bits utiles dans un conteneur de 3 octets.
+    let data = [0x00, 0x10, 0x00, 0xF0, 0xFF, 0xFF];
+    let mut file = wave(1, 1, 24, &data, false);
+    file[34..36].copy_from_slice(&20u16.to_le_bytes());
+    let (spec, ints, _) = decode_all(file, false);
+    assert_eq!(spec.format, SampleFormat::Int { bits: 24 });
+    assert_eq!(ints[0], [4_096, -16]);
+
+    // Taille RIFF laissée à 0 par un enregistreur, octets par seconde faux.
+    let mut file = wave(1, 1, 16, &[1, 0, 2, 0], false);
+    file[4..8].copy_from_slice(&0u32.to_le_bytes());
+    file[28..32].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(decode_all(file, false).1[0], [1, 2]);
+
+    // Chunk fmt placé après les données.
+    let file = wave(1, 1, 16, &[3, 0, 4, 0], false);
+    let (fmt, data) = (file[12..36].to_vec(), file[36..].to_vec());
+    let mut moved = file[..12].to_vec();
+    moved.extend(data);
+    moved.extend(fmt);
+    assert_eq!(decode_all(moved, false).1[0], [3, 4]);
+}

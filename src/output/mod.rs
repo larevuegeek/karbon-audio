@@ -2,6 +2,7 @@
 #[cfg(feature = "airplay")]
 pub mod airplay;
 mod audio_output;
+mod device_capabilities;
 // Décisions et rendu temps réel de la sortie CoreAudio exclusive : purs, testés partout.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod coreaudio_plan;
@@ -28,4 +29,5 @@ mod wasapi_ffi;
 mod wasapi_output;
 
 pub use audio_output::*;
-pub use output_factory::{find_output_device, list_output_devices, open_audio_output, output_backend_name, resolve_output_device};
+pub use device_capabilities::DeviceCapabilities;
+pub use output_factory::{device_capabilities, find_output_device, list_output_devices, open_audio_output, output_backend_name, resolve_output_device};

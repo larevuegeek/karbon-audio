@@ -145,8 +145,6 @@ fn respects_riff_end_instead_of_reading_a_fmt_appended_outside_the_container() {
 
 #[test]
 fn rejects_truncated_chunks_extensions_and_inconsistent_pcm_parameters() {
-    let mut bad_rate = format(1, 16, 2);
-    bad_rate[8..12].copy_from_slice(&0u32.to_le_bytes());
     let mut bad_align = format(1, 16, 2);
     bad_align[12..14].copy_from_slice(&1u16.to_le_bytes());
     let mut bad_extension = extensible(1, 24, 24);
@@ -156,7 +154,6 @@ fn rejects_truncated_chunks_extensions_and_inconsistent_pcm_parameters() {
         format(0xFFFE, 16, 2),
         bad_extension,
         extensible(1, 24, 25),
-        bad_rate,
         bad_align,
         format(1, 0, 2),
         format(1, 16, 0),
@@ -282,5 +279,31 @@ fn reads_only_the_start_of_16_bit_stereo_pcm_data_when_looking_for_dts() {
             read_audio_analysis_from(&mut source).unwrap().codec,
             AudioCodec::Pcm
         );
+    }
+}
+
+#[test]
+fn tolerates_a_wrong_byte_rate_a_20_bit_container_and_a_truncated_file() {
+    let mut bad_rate = format(1, 16, 2);
+    bad_rate[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let mut twenty_bits = format(1, 24, 2);
+    twenty_bits[14..16].copy_from_slice(&20u16.to_le_bytes());
+    for fmt in [bad_rate, twenty_bits] {
+        let bytes = file(&[chunk(b"fmt ", &fmt), chunk(b"data", &[0; 12])]);
+        assert_eq!(read_audio_analysis_from(Cursor::new(bytes)).unwrap().codec, AudioCodec::Pcm);
+    }
+    // Copie interrompue : RIFF et data annoncent plus que le fichier ne contient.
+    let mut bytes = file(&[chunk(b"fmt ", &format(1, 16, 2)), chunk(b"data", &[0; 400])]);
+    bytes.truncate(bytes.len() - 150);
+    assert_eq!(read_audio_analysis_from(Cursor::new(bytes)).unwrap().codec, AudioCodec::Pcm);
+}
+
+#[test]
+fn recognises_microsoft_and_ima_adpcm() {
+    for tag in [2u16, 0x11] {
+        let mut fmt = format(tag, 4, 2);
+        fmt[12..14].copy_from_slice(&2048u16.to_le_bytes());
+        let bytes = file(&[chunk(b"fmt ", &fmt), chunk(b"data", &[0; 2048])]);
+        assert_eq!(read_audio_analysis_from(Cursor::new(bytes)).unwrap().codec, AudioCodec::Adpcm);
     }
 }

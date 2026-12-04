@@ -12,8 +12,8 @@ const MAX_PACKET_LEN: usize = 16 << 20;
 pub(crate) enum OggStreamEvent {
     /// Page du flux suivi ; ses paquets complets sont disponibles.
     Page(OggPage),
-    /// Nouvelle page BOS : début d'un maillon chaîné.
-    Chained,
+    /// Nouvelle page BOS, à la position `offset` : début d'un maillon chaîné.
+    Chained { offset: u64 },
     End,
 }
 
@@ -53,6 +53,10 @@ impl OggPacketReader {
         &mut self.pages
     }
 
+    pub(crate) fn into_pages(self) -> OggReader {
+        self.pages
+    }
+
     /// Reprend la lecture à `offset`, sans paquet en cours.
     pub(crate) fn reposition(&mut self, offset: u64, last_sequence: Option<u32>) -> io::Result<()> {
         self.pages.reposition(offset)?;
@@ -87,7 +91,7 @@ impl OggPacketReader {
             };
             let header = page.header;
             if header.first {
-                return Ok(OggStreamEvent::Chained);
+                return Ok(OggStreamEvent::Chained { offset: page.offset });
             }
             if header.serial != self.serial {
                 continue;

@@ -2,6 +2,7 @@
 //! La sortie (carte son, flux réseau, transcodage) appelle `next_block` à son rythme ;
 //! le bloc emprunte les tampons internes du décodeur : aucune allocation par bloc.
 
+use crate::tags::Tags;
 use std::io;
 
 /// Représentation des échantillons d'un bloc.
@@ -105,6 +106,13 @@ pub trait AudioDecoder: Send {
     /// d'après la table Xing ou le débit). Par défaut, `seek`.
     fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
         self.seek(frame)
+    }
+
+    /// Tags portés par le flux lui-même, qui changent en cours de lecture (radio Ogg
+    /// chaînée : un maillon par morceau). Rendus une seule fois, juste après le premier bloc
+    /// qu'ils concernent ; `None` sinon.
+    fn take_stream_tags(&mut self) -> Option<Tags> {
+        None
     }
 }
 

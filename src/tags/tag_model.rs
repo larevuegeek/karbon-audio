@@ -376,18 +376,20 @@ impl Tags {
         self.pictures.iter().find(|picture| picture.kind == PictureKind::FrontCover).or_else(|| self.pictures.first())
     }
 
-    /// ReplayGain des champs `REPLAYGAIN_*` (`-6.5 dB`, `0.98`).
+    /// ReplayGain des champs `REPLAYGAIN_*` (`-6.5 dB`, `+3,2 dB`, `0.98`). Une crête
+    /// nulle, négative (écrite en dB par certains outils) ou illisible est ignorée.
     pub fn replay_gain(&self) -> ReplayGain {
         let value = |key: TagKey| {
             let text = self.get(&key)?.trim();
             let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
-            number.trim().parse::<f32>().ok()
+            number.trim().replace(',', ".").parse::<f32>().ok().filter(|value| value.is_finite())
         };
+        let peak = |key: TagKey| value(key).filter(|peak| *peak > 0.0);
         ReplayGain {
             track_gain: value(TagKey::ReplayGainTrackGain),
-            track_peak: value(TagKey::ReplayGainTrackPeak),
+            track_peak: peak(TagKey::ReplayGainTrackPeak),
             album_gain: value(TagKey::ReplayGainAlbumGain),
-            album_peak: value(TagKey::ReplayGainAlbumPeak),
+            album_peak: peak(TagKey::ReplayGainAlbumPeak),
         }
     }
 }

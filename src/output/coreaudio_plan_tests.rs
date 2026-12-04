@@ -169,3 +169,15 @@ fn disposition_memoire_asbd() {
     assert_eq!(size_of::<StreamDescription>(), 40);
     assert_eq!(align_of::<StreamDescription>(), 8);
 }
+
+#[test]
+fn physical_formats_tell_which_containers_a_rate_accepts() {
+    let mut non_mixable = integer(32, 4, 2);
+    non_mixable.format_flags |= FLAG_IS_NON_MIXABLE;
+    let available = [ranged(integer(24, 4, 2), 44_100.0, 192_000.0), ranged(integer(16, 2, 2), 44_100.0, 48_000.0), ranged(non_mixable, 44_100.0, 384_000.0), ranged(integer(24, 3, 8), 44_100.0, 384_000.0)];
+    assert!(physical_accepts(&available, 96_000, 4, 24, false));
+    assert!(!physical_accepts(&available, 96_000, 3, 24, false), "24 bits packé seulement en 8 canaux");
+    assert!(!physical_accepts(&available, 96_000, 2, 16, false), "16 bits limité à 48 kHz");
+    assert!(!physical_accepts(&available, 384_000, 4, 32, false), "format non mixable ignoré");
+    assert!(!physical_accepts(&available, 48_000, 4, 32, true), "pas de Float32 déclaré");
+}

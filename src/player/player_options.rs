@@ -27,7 +27,8 @@ pub struct ReplayGainSettings {
     pub mode: ReplayGainMode,
     /// Ajouté au gain lu, en dB.
     pub preamp_db: f32,
-    /// Gain appliqué aux fichiers sans ReplayGain, en dB (mode actif seulement).
+    /// Gain appliqué aux fichiers sans ReplayGain, en dB (mode actif seulement, sans
+    /// préampli). Tout gain est borné entre −40 et +12 dB.
     pub fallback_db: f32,
     /// Limite le gain pour que la crête annoncée ne dépasse pas la pleine échelle.
     pub prevent_clipping: bool,

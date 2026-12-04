@@ -289,6 +289,29 @@ impl PcmDevice {
         Ok(setup)
     }
 
+    /// Le périphérique prend-il ce format tel quel (sans rééchantillonnage) ? Rien n'est
+    /// appliqué : l'espace de configuration est seulement restreint puis abandonné.
+    pub fn supports(&self, format: c_int, rate: u32, channels: u16) -> bool {
+        let api = self.api;
+        let mut hw = ptr::null_mut();
+        // SAFETY : `hw` reçoit une structure allouée par ALSA, libérée ci-dessous.
+        if unsafe { (api.hw_params_malloc)(&mut hw) } < 0 {
+            return false;
+        }
+        // SAFETY : flux ouvert, `hw` valide ; chaque appel ne fait que restreindre `hw`.
+        let accepted = unsafe {
+            (api.hw_params_any)(self.pcm, hw) >= 0
+                && (api.hw_params_set_rate_resample)(self.pcm, hw, 0) >= 0
+                && (api.hw_params_set_access)(self.pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) >= 0
+                && (api.hw_params_set_format)(self.pcm, hw, format) >= 0
+                && (api.hw_params_set_channels)(self.pcm, hw, c_uint::from(channels)) >= 0
+                && (api.hw_params_set_rate)(self.pcm, hw, rate, 0) >= 0
+        };
+        // SAFETY : structure allouée ci-dessus, libérée une seule fois.
+        unsafe { (api.hw_params_free)(hw) };
+        accepted
+    }
+
     /// Démarre la restitution quand le tampon est plein (pas de démarrage sur un filet de données).
     fn set_start_threshold(&mut self, frames: u32) -> io::Result<()> {
         let api = self.api;

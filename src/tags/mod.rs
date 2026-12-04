@@ -15,6 +15,7 @@ mod tag_reader;
 mod vorbis;
 mod write;
 pub(crate) use cached_source::CachedSource;
+pub(crate) use vorbis::OggTagCollector;
 pub use tag_model::{Picture, PictureData, PictureKind, ReplayGain, TagItem, TagKey, Tags};
 pub use tag_reader::{load_picture, read_tags, read_tags_from, read_track_tags, read_track_tags_from};
 pub use write::{Id3v2Version, WriteOptions, WriteOutcome, write_tags};

@@ -19,11 +19,11 @@ pub use crate::streaming::{AudioStream, StreamFormat, StreamOptions, open_stream
 pub use crate::transcoder::{TranscodeContainer, TranscodeOptions, Transcoder, transcode_file};
 
 #[cfg(feature = "output")]
-pub use crate::output::{HardwareFormat, OutputDevice, OutputOptions, list_output_devices};
+pub use crate::output::{DeviceCapabilities, HardwareFormat, OutputDevice, OutputOptions, device_capabilities, list_output_devices};
 
 #[cfg(feature = "player")]
 pub use crate::player::{
-    AudioPlayer, CrossfadeSettings, EventSubscription, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
+    AudioPlayer, CrossfadeSettings, EventSubscription, PlaybackChain, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
     ReplayGainSettings, RepeatMode, SourceProvider, OutputOpener, system_opener, QualityProfile,
 };
 #[cfg(feature = "player")]

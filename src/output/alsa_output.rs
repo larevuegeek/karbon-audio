@@ -17,6 +17,7 @@ use super::audio_output::{
 use super::format_candidates::{SampleCandidate, hardware_rate, sample_candidates};
 use super::period_buffer::PeriodBuffer;
 use crate::decoder::{AudioBlock, AudioSpec, SampleFormat};
+use super::device_capabilities::DeviceCapabilities;
 use std::io;
 
 const DEFAULT_BUFFER_MS: u32 = 200;
@@ -87,6 +88,21 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Aucune sortie audio locale")))
+}
+
+/// Formats acceptés en accès direct (`hw:`). Un autre périphérique passe par une couche
+/// de conversion qui accepte tout : rien n'y est bit-perfect, la liste reste vide.
+pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
+    check_alsa()?;
+    let name = match device_id {
+        Some(id) => id.to_string(),
+        None => first_hw_device().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Aucune carte en accès direct"))?,
+    };
+    if !name.starts_with("hw:") {
+        return Ok(DeviceCapabilities::default());
+    }
+    let pcm = PcmDevice::open(&name)?;
+    Ok(DeviceCapabilities::probe(true, |rate, candidate| pcm.supports(alsa_format(candidate.sample), rate, 2)))
 }
 
 fn first_hw_device() -> Option<String> {

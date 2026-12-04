@@ -2,8 +2,10 @@
 //! description de la piste dont il vient. Les blocs sont recyclés : la sortie rend chaque
 //! bloc joué au décodage, qui le remplit à nouveau sans réallouer.
 
+use super::PlaybackChain;
 use super::play_queue::QueueItemId;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
+use crate::tags::Tags;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,8 +21,18 @@ pub(super) struct TrackInfo {
     pub spec: AudioSpec,
     /// Durée en trames jouées.
     pub total_frames: Option<u64>,
+    /// Durée estimée quand elle n'est pas annoncée (affichage seulement).
+    pub estimated_frames: Option<u64>,
+    pub chain: PlaybackChain,
     /// Flux en direct : pas de déplacement.
     pub live: bool,
+}
+
+impl TrackInfo {
+    /// Durée affichée, en secondes : annoncée, sinon estimée.
+    pub fn duration_seconds(&self) -> Option<f64> {
+        self.total_frames.or(self.estimated_frames).map(|frames| frames as f64 / f64::from(self.spec.sample_rate.max(1)))
+    }
 }
 
 /// Plans d'un bloc, dans la représentation du format joué.
@@ -52,11 +64,25 @@ pub(super) struct SampleChunk {
     pub data: ChunkData,
     /// Dernier bloc de la piste.
     pub end_of_track: bool,
+    /// Tags du flux qui changent avec ce bloc (radio Ogg chaînée).
+    pub tags: Option<Arc<Tags>>,
+}
+
+/// Prolonge chaque plan de `length` valeurs prises au canal source que lui donne `layout`,
+/// ou de silence ; `layout` vide : plan pour plan.
+fn extend_planes<T: Copy>(planes: &mut [Vec<T>], source: &[Vec<T>], layout: &[Option<usize>], length: usize, silence: T) {
+    for (channel, plane) in planes.iter_mut().enumerate() {
+        let from = if layout.is_empty() { Some(channel) } else { layout.get(channel).copied().flatten() };
+        match from.and_then(|from| source.get(from)) {
+            Some(samples) => plane.extend_from_slice(&samples[..length]),
+            None => plane.resize(plane.len() + length, silence),
+        }
+    }
 }
 
 impl SampleChunk {
     pub(super) fn empty() -> Self {
-        Self { kind: ChunkKind::Audio, generation: 0, epoch: 0, track: None, start_frame: 0, frames: 0, data: ChunkData::Int(Vec::new()), end_of_track: false }
+        Self { kind: ChunkKind::Audio, generation: 0, epoch: 0, track: None, start_frame: 0, frames: 0, data: ChunkData::Int(Vec::new()), end_of_track: false, tags: None }
     }
 
     /// Prépare le bloc pour une piste : plans de la bonne représentation, vides.
@@ -85,26 +111,16 @@ impl SampleChunk {
         self.start_frame = start_frame;
         self.frames = 0;
         self.end_of_track = false;
+        self.tags = None;
     }
 
-    /// Ajoute un bloc décodé (même représentation que le format joué).
-    pub(super) fn append(&mut self, block: &AudioBlock<'_>) {
+    /// Ajoute un bloc décodé (même représentation que le format joué) ; `layout` : canal
+    /// source de chaque canal joué (voir `expanded_layout`, vide : canaux tels quels).
+    pub(super) fn append(&mut self, block: &AudioBlock<'_>, layout: &[Option<usize>]) {
         match (&mut self.data, block.planes) {
-            (ChunkData::Int(planes), AudioPlanes::Int(source)) => {
-                for (plane, from) in planes.iter_mut().zip(source) {
-                    plane.extend_from_slice(&from[..block.frames]);
-                }
-            }
-            (ChunkData::Float(planes), AudioPlanes::Float(source)) => {
-                for (plane, from) in planes.iter_mut().zip(source) {
-                    plane.extend_from_slice(&from[..block.frames]);
-                }
-            }
-            (ChunkData::Dsd(planes), AudioPlanes::Dsd(source)) => {
-                for (plane, from) in planes.iter_mut().zip(source) {
-                    plane.extend_from_slice(&from[..block.frames.div_ceil(8)]);
-                }
-            }
+            (ChunkData::Int(planes), AudioPlanes::Int(source)) => extend_planes(planes, source, layout, block.frames, 0),
+            (ChunkData::Float(planes), AudioPlanes::Float(source)) => extend_planes(planes, source, layout, block.frames, 0.0),
+            (ChunkData::Dsd(planes), AudioPlanes::Dsd(source)) => extend_planes(planes, source, &[], block.frames.div_ceil(8), 0x69),
             _ => return,
         }
         self.frames += block.frames;
@@ -118,13 +134,12 @@ impl SampleChunk {
         }
     }
 
-    /// Ajoute des flottants déjà traités.
-    pub(super) fn append_float(&mut self, source: &[Vec<f32>]) {
+    /// Ajoute des flottants déjà traités (`layout` : comme pour `append`).
+    pub(super) fn append_float(&mut self, source: &[Vec<f32>], layout: &[Option<usize>]) {
         if let ChunkData::Float(planes) = &mut self.data {
-            for (plane, from) in planes.iter_mut().zip(source) {
-                plane.extend_from_slice(from);
-            }
-            self.frames += source.first().map_or(0, Vec::len);
+            let frames = source.first().map_or(0, Vec::len);
+            extend_planes(planes, source, layout, frames, 0.0);
+            self.frames += frames;
         }
     }
 

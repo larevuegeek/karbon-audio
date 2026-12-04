@@ -6,6 +6,7 @@
 //! - Partagé : le mixeur Windows reçoit du flottant 32 bits à la fréquence du fichier et
 //!   convertit vers son format interne (AUTOCONVERTPCM + rééchantillonneur du système).
 
+use super::device_capabilities::DeviceCapabilities;
 use super::audio_output::{
     AudioOutput, HardwareFormat, HardwareSample, OutputDevice, OutputOptions, OutputState, output_unsupported,
 };
@@ -74,6 +75,27 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
     })?;
     output.priority = priority;
     Ok(Box::new(output))
+}
+
+/// Formats acceptés en exclusif (le pilote répond sans ouvrir de flux) et format du mixeur.
+pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
+    let enumerator = DeviceEnumerator::new()?;
+    let device = match device_id {
+        Some(id) => enumerator.device(id)?,
+        None => enumerator
+            .default_render_device()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Aucune sortie audio locale"))?,
+    };
+    let client = device.activate_audio_client()?;
+    let mut capabilities = DeviceCapabilities::probe(false, |rate, candidate| {
+        wave_variants(rate, 2, candidate).iter().any(|format| client.supports_exclusive(format))
+    });
+    if let Ok(mix) = client.mix_format() {
+        capabilities.mix_rate = Some(mix.sample_rate);
+        capabilities.mix_bits = u8::try_from(mix.bits).ok();
+        capabilities.mix_channels = Some(mix.channels);
+    }
+    Ok(capabilities)
 }
 
 fn open_exclusive(device: &Device, spec: AudioSpec, options: &OutputOptions) -> io::Result<WasapiOutput> {

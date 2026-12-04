@@ -26,6 +26,7 @@ use crate::source::format::ogg::{
     OGG_NO_GRANULE, OGG_PROBE_CHUNK, OGG_STREAM_CHUNK, OggBosPage, OggPacketReader, OggPage, OggReader,
     OggStreamEvent, completed_packets, read_ogg_last_granule, read_ogg_stream_start,
 };
+use crate::tags::Tags;
 use std::io;
 
 /// La dichotomie s'arrête sous cet écart ; le reste est parcouru page par page.
@@ -77,25 +78,126 @@ struct StreamOrigin {
     last_granule: Option<u64>,
 }
 
-/// Ouvre le premier flux audio reconnu (numéro de série croissant, comme Symphonia).
+/// Ouvre le premier flux audio reconnu (numéro de série croissant, comme Symphonia). Un
+/// maillon chaîné termine la lecture.
 pub(crate) fn open_ogg_decoder(
     source: Box<dyn ReadSeek>,
     options: DecoderOptions,
 ) -> io::Result<Box<dyn AudioDecoder>> {
-    open_ogg_pages(OggReader::new(source)?, options)
+    Ok(open_ogg_link(OggReader::new(source)?, 0, options)?)
 }
 
 /// Flux Ogg (radio, fichier en téléchargement) : la dernière page n'est pas cherchée, la
-/// durée reste inconnue.
+/// durée reste inconnue. `live` : les maillons chaînés sont lus à la suite (radio Icecast,
+/// un flux logique par morceau).
 pub(crate) fn open_ogg_stream_decoder(
     source: Box<dyn ReadSeek>,
     options: DecoderOptions,
+    live: bool,
 ) -> io::Result<Box<dyn AudioDecoder>> {
-    open_ogg_pages(OggReader::with_stream(source, true)?, options)
+    let mut pages = OggReader::with_stream(source, true)?;
+    if live {
+        pages.collect_tags();
+    }
+    let mut link = open_ogg_link(pages, 0, options)?;
+    if !live {
+        return Ok(link);
+    }
+    let tags = link.take_tags();
+    Ok(Box::new(OggChain { spec: link.spec(), link: Some(link), options, tags }))
 }
 
-fn open_ogg_pages(mut pages: OggReader, options: DecoderOptions) -> io::Result<Box<dyn AudioDecoder>> {
-    let start = read_ogg_stream_start(&mut pages)?;
+/// Maillon d'un fichier Ogg, décodé jusqu'à sa fin ou jusqu'au maillon suivant.
+trait OggLink: AudioDecoder {
+    /// Échantillons du prochain bloc, rendu ensuite par `block` ; `None` en fin de maillon.
+    fn advance(&mut self) -> io::Result<Option<usize>>;
+
+    fn block(&self, frames: usize) -> AudioBlock<'_>;
+
+    /// Position de la page BOS du maillon suivant, quand c'est elle qui a terminé celui-ci.
+    fn chained(&self) -> Option<u64>;
+
+    fn into_pages(self: Box<Self>) -> OggReader;
+
+    /// Commentaires recueillis à l'ouverture du maillon (`OggReader::collect_tags`).
+    fn take_tags(&mut self) -> Option<Tags>;
+}
+
+/// Maillons lus à la suite tant que leur format ne change pas ; un format différent termine
+/// le flux.
+struct OggChain {
+    link: Option<Box<dyn OggLink>>,
+    spec: AudioSpec,
+    options: DecoderOptions,
+    /// Tags du maillon ouvert, pas encore rendus.
+    tags: Option<Tags>,
+}
+
+impl OggChain {
+    /// Ouvre le maillon suivant ; `false` en fin de flux.
+    fn next_link(&mut self) -> io::Result<bool> {
+        let Some(link) = self.link.take() else {
+            return Ok(false);
+        };
+        let chained = link.chained();
+        let mut pages = link.into_pages();
+        let offset = match chained {
+            Some(offset) => offset,
+            // Maillon clos par sa page EOS : le suivant commence à la prochaine page BOS.
+            None => loop {
+                match pages.next_page()? {
+                    Some(page) if page.header.first => break page.offset,
+                    Some(_) => {}
+                    None => return Ok(false),
+                }
+            },
+        };
+        pages.collect_tags();
+        let mut next = open_ogg_link(pages, offset, self.options)?;
+        if next.spec() != self.spec {
+            return Ok(false);
+        }
+        self.tags = next.take_tags();
+        self.link = Some(next);
+        Ok(true)
+    }
+}
+
+impl AudioDecoder for OggChain {
+    fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        None
+    }
+
+    fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {
+        loop {
+            let Some(link) = self.link.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(frames) = link.advance()? {
+                return Ok(self.link.as_ref().map(|link| link.block(frames)));
+            }
+            if !self.next_link()? {
+                self.link = None;
+                return Ok(None);
+            }
+        }
+    }
+
+    fn seek(&mut self, _frame: u64) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Flux Ogg chaîné : déplacement impossible"))
+    }
+
+    fn take_stream_tags(&mut self) -> Option<Tags> {
+        self.tags.take()
+    }
+}
+
+fn open_ogg_link(mut pages: OggReader, from: u64, options: DecoderOptions) -> io::Result<Box<dyn OggLink>> {
+    let start = read_ogg_stream_start(&mut pages, from)?;
     let mut streams: Vec<&OggBosPage> = start.streams.iter().collect();
     streams.sort_by_key(|stream| stream.serial);
     let Some((stream, kind)) = streams
@@ -214,6 +316,8 @@ pub(crate) struct OggDecoder<C: OggPacketCodec> {
     /// Aucune page contenant un paquet audio n'a encore été lue depuis le début.
     initial: bool,
     finished: bool,
+    /// Page BOS du maillon suivant, qui a terminé celui-ci.
+    chained: Option<u64>,
     /// Après un déplacement : chercher la page d'ancrage.
     anchoring: bool,
     /// Après un déplacement : écarter les échantillons datés avant.
@@ -243,6 +347,7 @@ impl<C: OggPacketCodec> OggDecoder<C> {
             previous_end: None,
             initial: true,
             finished: false,
+            chained: None,
             anchoring: false,
             skip_before: None,
         };
@@ -272,7 +377,12 @@ impl<C: OggPacketCodec> OggDecoder<C> {
             }
             match decoder.reader.next_page()? {
                 OggStreamEvent::Page(next) => page = next,
-                OggStreamEvent::Chained | OggStreamEvent::End => {
+                OggStreamEvent::Chained { offset } => {
+                    decoder.finished = true;
+                    decoder.chained = Some(offset);
+                    break;
+                }
+                OggStreamEvent::End => {
                     decoder.finished = true;
                     break;
                 }
@@ -410,6 +520,7 @@ impl<C: OggPacketCodec> OggDecoder<C> {
         self.previous_end = None;
         self.initial = true;
         self.finished = false;
+        self.chained = None;
         self.anchoring = false;
         Ok(())
     }
@@ -433,6 +544,11 @@ impl<C: OggPacketCodec> OggDecoder<C> {
     fn find_anchor(&mut self, target: i64) -> io::Result<Option<u64>> {
         let mut low = self.audio_offset;
         let mut high = self.reader.pages().file_len();
+        if high == u64::MAX {
+            // Longueur inconnue (fichier en téléchargement) : une dichotomie attendrait la fin
+            // du fichier ; les pages sont parcourues depuis le début.
+            high = low;
+        }
         while high - low > BISECTION_STOP {
             let middle = low + (high - low) / 2;
             match self.probe(middle, high)? {
@@ -479,6 +595,7 @@ impl<C: OggPacketCodec> OggDecoder<C> {
                 self.previous_end = None;
                 self.initial = false;
                 self.finished = false;
+                self.chained = None;
                 self.anchoring = true;
                 return Ok(target);
             }
@@ -498,6 +615,17 @@ impl<C: OggPacketCodec + 'static> AudioDecoder for OggDecoder<C> {
     }
 
     fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {
+        Ok(self.advance()?.map(|frames| self.codec.block(frames)))
+    }
+
+    fn seek(&mut self, frame: u64) -> io::Result<u64> {
+        let target = self.total.map_or(frame, |total| frame.min(total));
+        self.seek_to(target)
+    }
+}
+
+impl<C: OggPacketCodec + 'static> OggLink for OggDecoder<C> {
+    fn advance(&mut self) -> io::Result<Option<usize>> {
         loop {
             if self.next < self.pending.len() {
                 let packet = self.pending[self.next];
@@ -536,7 +664,7 @@ impl<C: OggPacketCodec + 'static> AudioDecoder for OggDecoder<C> {
                 if start > 0 {
                     self.codec.discard_front(start, end);
                 }
-                return Ok(Some(self.codec.block(end - start)));
+                return Ok(Some(end - start));
             }
             if self.finished {
                 return Ok(None);
@@ -549,14 +677,29 @@ impl<C: OggPacketCodec + 'static> AudioDecoder for OggDecoder<C> {
                         self.load_page(&page);
                     }
                 }
-                OggStreamEvent::Chained | OggStreamEvent::End => self.finished = true,
+                OggStreamEvent::Chained { offset } => {
+                    self.finished = true;
+                    self.chained = Some(offset);
+                }
+                OggStreamEvent::End => self.finished = true,
             }
         }
     }
 
-    fn seek(&mut self, frame: u64) -> io::Result<u64> {
-        let target = self.total.map_or(frame, |total| frame.min(total));
-        self.seek_to(target)
+    fn block(&self, frames: usize) -> AudioBlock<'_> {
+        self.codec.block(frames)
+    }
+
+    fn chained(&self) -> Option<u64> {
+        self.chained
+    }
+
+    fn into_pages(self: Box<Self>) -> OggReader {
+        self.reader.into_pages()
+    }
+
+    fn take_tags(&mut self) -> Option<Tags> {
+        self.reader.pages().take_tags()
     }
 }
 

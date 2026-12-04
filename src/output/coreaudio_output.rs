@@ -19,10 +19,11 @@ use super::coreaudio_ffi::{
     toggle_hog_mode, virtual_format,
 };
 use super::coreaudio_plan::{
-    ExclusiveCheck, StreamDescription, bit_perfect_verdict, choose_physical_format, describe_rates, rate_declared,
-    same_layout, same_rate, source_bits,
+    ExclusiveCheck, StreamDescription, bit_perfect_verdict, choose_physical_format, describe_rates, physical_accepts,
+    rate_declared, same_layout, same_rate, source_bits,
 };
 use super::coreaudio_render::{RenderShared, Renderer};
+use super::device_capabilities::DeviceCapabilities;
 use super::format_candidates::hardware_rate;
 use super::period_buffer::PeriodBuffer;
 use crate::decoder::{AudioBlock, AudioSpec, SampleFormat};
@@ -76,6 +77,31 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
         // Périphérique occupé (hog mode d'une autre application) ou autre échec : partagé.
         Err(error) => open_shared(spec, device, options, true, Some(format!("exclusif refusé : {error}"))),
     }
+}
+
+/// Formats physiques que le premier flux de sortie déclare (le HAL convertit le Float32
+/// reçu vers eux sans perte jusqu'à 24 bits) et format virtuel du mixeur.
+pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
+    let devices = output_devices()?;
+    let default = default_output_device().ok();
+    let device = match device_id {
+        Some(uid) => devices.iter().find(|device| device.uid == uid),
+        None => devices.iter().find(|device| Some(device.id) == default),
+    }
+    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "périphérique introuvable"))?;
+    let ranges = available_nominal_rates(device.id)?;
+    let stream = output_streams(device.id)?.first().copied();
+    let available = stream.map(|stream| available_physical_formats(stream).unwrap_or_default()).unwrap_or_default();
+    let mut capabilities = DeviceCapabilities::probe(false, |rate, candidate| {
+        let float = candidate.sample == HardwareSample::F32Le;
+        rate_declared(&ranges, rate) && physical_accepts(&available, rate, candidate.sample.bytes() as u32, u32::from(candidate.valid_bits), float)
+    });
+    if let Some(format) = stream.and_then(|stream| virtual_format(stream).ok()) {
+        capabilities.mix_rate = Some(format.sample_rate.round() as u32);
+        capabilities.mix_bits = u8::try_from(format.bits_per_channel).ok();
+        capabilities.mix_channels = u16::try_from(format.channels_per_frame).ok();
+    }
+    Ok(capabilities)
 }
 
 // --- Exclusif ------------------------------------------------------------------------------

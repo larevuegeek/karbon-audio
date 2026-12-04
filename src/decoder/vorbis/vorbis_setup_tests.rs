@@ -8,7 +8,7 @@ const SURROUND: &[u8] = include_bytes!("../ogg/ogg_fixture_vorbis_51.ogg");
 /// Paquets d'identification et de configuration d'un fichier Ogg Vorbis.
 fn headers(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut pages = OggReader::new(Box::new(Cursor::new(bytes.to_vec()))).unwrap();
-    let start = read_ogg_stream_start(&mut pages).unwrap();
+    let start = read_ogg_stream_start(&mut pages, 0).unwrap();
     let stream = &start.streams[0];
     let identification = stream.packet.clone().unwrap();
     let mut reader = OggPacketReader::new(pages, stream.serial);

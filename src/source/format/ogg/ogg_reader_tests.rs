@@ -115,7 +115,7 @@ fn assembles_packets_across_pages_and_drops_orphan_continuations() {
     bytes.extend(page(1, 200, 9, 5, &[4, 1], b"lostk"));
     let mut packets = OggPacketReader::new(reader(bytes), 9);
     packets.reposition(0, None).unwrap();
-    assert_eq!(packets.next_page().unwrap(), OggStreamEvent::Chained);
+    assert!(matches!(packets.next_page().unwrap(), OggStreamEvent::Chained { .. }));
     packets.reposition(data_offset, Some(0)).unwrap();
     let OggStreamEvent::Page(first) = packets.next_page().unwrap() else {
         panic!()
@@ -157,7 +157,7 @@ fn finds_bos_streams_and_last_granule() {
     bytes.extend(page(4, 39_500, 5, 40, &[10], &[0; 10]));
     bytes.extend(page(0, 7, 2, 1, &[1], &[0]));
     let mut pages = reader(bytes);
-    let start = read_ogg_stream_start(&mut pages).unwrap();
+    let start = read_ogg_stream_start(&mut pages, 0).unwrap();
     assert_eq!(start.data_offset, data_offset);
     assert_eq!(start.streams.len(), 2);
     assert_eq!(start.streams[0].packet.as_deref(), Some(&b"abcd"[..]));

@@ -9,9 +9,10 @@
 //! périphérique contre l'horloge murale (une dérive nette trahit un tampon mal alimenté).
 
 use karbon_audio::dsp::{EqPreset, EqualizerSettings, parse_equalizer_apo};
-use karbon_audio::output::{list_output_devices, output_backend_name};
+use karbon_audio::output::{DeviceCapabilities, device_capabilities, list_output_devices, output_backend_name};
 use karbon_audio::player::{AudioPlayer, CrossfadeSettings, PlaybackState, PlayerEvent, PlayerOptions, ReplayGainMode};
 use karbon_audio::resampler::ResamplerQuality;
+use karbon_audio::tags::TagKey;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -41,8 +42,34 @@ fn list_devices() -> io::Result<()> {
     for (index, device) in devices.iter().enumerate() {
         let marker = if device.is_default { " (défaut)" } else { "" };
         println!("  {:>2}. {}{marker}\n      id : {}", index + 1, device.name, device.id);
+        match device_capabilities(Some(&device.id)) {
+            Ok(capabilities) => println!("      {}", describe_capabilities(&capabilities)),
+            Err(error) => println!("      capacités inconnues : {error}"),
+        }
     }
     Ok(())
+}
+
+fn describe_capabilities(capabilities: &DeviceCapabilities) -> String {
+    let mut parts = Vec::new();
+    match (capabilities.exclusive_rates.first(), capabilities.exclusive_rates.last()) {
+        (Some(low), Some(high)) => {
+            let mut bits: Vec<String> = capabilities.exclusive_bits.iter().map(u8::to_string).collect();
+            if capabilities.exclusive_float {
+                bits.push("flottant".into());
+            }
+            parts.push(format!("exclusif {}–{} kHz, {} bits", f64::from(*low) / 1000.0, f64::from(*high) / 1000.0, bits.join("/")));
+        }
+        _ => parts.push("exclusif : aucun format".into()),
+    }
+    if !capabilities.dop_rates.is_empty() {
+        let dsd: Vec<String> = capabilities.dop_rates.iter().map(|rate| format!("DSD{}", rate / 44_100)).collect();
+        parts.push(format!("DoP {}", dsd.join("/")));
+    }
+    if let (Some(rate), Some(bits), Some(channels)) = (capabilities.mix_rate, capabilities.mix_bits, capabilities.mix_channels) {
+        parts.push(format!("mixeur {rate} Hz {bits} bits {channels} canaux"));
+    }
+    parts.join(" ; ")
 }
 
 struct PlayArguments {
@@ -184,6 +211,12 @@ fn play(args: &[String]) -> io::Result<()> {
                     failure = Some(message);
                     finished = true;
                 }
+                PlayerEvent::OutputLost { message } => eprintln!("⚠ Sortie perdue ({message}) : reprise"),
+                PlayerEvent::TagsChanged { tags, .. } => {
+                    let field = |key: TagKey| tags.get(&key).unwrap_or("?").to_string();
+                    println!("♪ {} — {}", field(TagKey::Artist), field(TagKey::Title));
+                }
+                _ => {}
             }
         }
         let status = player.status();

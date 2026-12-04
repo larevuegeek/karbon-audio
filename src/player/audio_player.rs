@@ -23,7 +23,9 @@ use super::sample_chunk::SampleChunk;
 use super::spsc_queue::spsc_queue;
 use crate::decoder::AudioSpec;
 use crate::dsp::EqualizerSettings;
+use crate::source::codec::AudioCodec;
 use crate::output::{HardwareFormat, OutputOptions};
+use crate::tags::Tags;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,15 +73,20 @@ pub enum PlaybackState {
 /// Instantané de l'état du lecteur.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub struct PlayerStatus {
     pub state: PlaybackState,
     /// Entrée de la file entendue (pas forcément celle en cours de décodage).
     pub item: Option<QueueItemId>,
     pub path: Option<PathBuf>,
+    /// Format joué : celui du fichier, ou après conversion (voir `chain`).
     pub source: Option<AudioSpec>,
+    /// Traitements de la piste entendue, du fichier au format joué.
+    pub chain: Option<PlaybackChain>,
     pub hardware: Option<HardwareFormat>,
     /// Position entendue dans la piste, d'après l'horloge du périphérique.
     pub position_seconds: f64,
+    /// Durée annoncée par le fichier, sinon estimée (MP3 sans en-tête : taille sur débit).
     pub duration_seconds: Option<f64>,
     /// Trames matérielles jouées depuis le dernier déplacement (compteur brut de l'horloge).
     pub played_hardware_frames: u64,
@@ -100,11 +107,39 @@ pub struct PlayerStatus {
     pub equalizer_active: bool,
     /// Vitesse de lecture (1 : normale).
     pub speed: f32,
+    /// Tags portés par le flux entendu (radio Ogg chaînée : morceau en cours) ; `None`
+    /// pour un fichier, dont les tags se lisent à part.
+    pub stream_tags: Option<Tags>,
     pub last_error: Option<String>,
+}
+
+/// Ce que le lecteur fait du son de la piste entendue, du fichier jusqu'au format joué.
+/// L'égaliseur, la vitesse et le volume sont donnés à part dans `PlayerStatus`, la
+/// conversion par la sortie dans `HardwareFormat`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct PlaybackChain {
+    /// Codec ; `None` quand le flux ne le dit pas (Ogg reçu en flux).
+    pub codec: Option<AudioCodec>,
+    /// Format décodé, avant toute conversion.
+    pub decoded: AudioSpec,
+    /// DSD converti en PCM à cette fréquence (la sortie ne prend pas le DSD).
+    pub dsd_to_pcm: Option<u32>,
+    /// Multicanal réduit en stéréo (ITU-R BS.775).
+    pub downmixed: bool,
+    /// Canaux envoyés quand la sortie refuse ceux du fichier : mono dupliqué, canaux
+    /// ajoutés en silence (HDMI). Les échantillons ne sont pas convertis.
+    pub expanded_to: Option<u16>,
+    /// Rééchantillonné depuis cette fréquence, vers celle de `PlayerStatus::source`.
+    pub resampled_from: Option<u32>,
+    /// Gain ReplayGain appliqué, en dB (préampli compris).
+    pub replay_gain_db: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
 pub enum PlayerEvent {
     /// Une piste devient audible ; `gapless` : enchaînée sans rouvrir le périphérique.
     TrackStarted { item: QueueItemId, path: PathBuf, hardware: HardwareFormat, gapless: bool },
@@ -113,6 +148,12 @@ pub enum PlayerEvent {
     /// Plus rien à jouer.
     QueueFinished,
     Error { item: Option<QueueItemId>, path: Option<PathBuf>, message: String },
+    /// La sortie a cessé de répondre (DAC débranché…) : la lecture reprend là où on
+    /// l'entendait, sur la même sortie si elle revient, sinon sur celle par défaut.
+    OutputLost { message: String },
+    /// Les tags du flux entendu changent (radio Ogg chaînée : nouveau morceau), au moment
+    /// où on l'entend. Aussi rendus par `PlayerStatus::stream_tags`.
+    TagsChanged { item: QueueItemId, path: PathBuf, tags: Tags },
 }
 
 /// Blocs au plus dans le tampon (chacun dure au moins 50 ms).

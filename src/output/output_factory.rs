@@ -2,6 +2,7 @@
 //! CoreAudio (macOS). Ailleurs, aucune sortie locale : le serveur reste utilisable en réseau.
 
 use super::audio_output::{AudioOutput, HardwareFormat, OutputDevice, OutputOptions, OutputState};
+use super::device_capabilities::DeviceCapabilities;
 use crate::decoder::{AudioBlock, AudioSpec};
 use std::io;
 
@@ -31,6 +32,27 @@ pub fn list_output_devices() -> io::Result<Vec<OutputDevice>> {
     return backend::list_devices();
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     Ok(Vec::new())
+}
+
+/// Ce que la sortie `device_id` (désignée comme pour `OutputOptions::device_id` ; par
+/// défaut, celle du système) accepte sans conversion. Sondé sans rien jouer, en une
+/// fraction de seconde ; une sortie tenue en exclusif par une lecture refuse tout.
+pub fn device_capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        let Some(query) = device_id else { return backend::capabilities(None) };
+        match find_output_device(&list_output_devices()?, query)? {
+            Some(device) => backend::capabilities(Some(&device.id)),
+            // Sous Linux, un nom ALSA absent de la liste (`hw:1,0`) est sondé tel quel.
+            None if cfg!(target_os = "linux") => backend::capabilities(Some(query)),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, format!("Sortie « {query} » introuvable"))),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = device_id;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Aucune sortie audio locale sur ce système"))
+    }
 }
 
 /// Ouvre un flux pour `spec` : format natif en accès exclusif si demandé et accepté

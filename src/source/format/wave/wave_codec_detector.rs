@@ -35,27 +35,25 @@ pub(crate) fn read_wave_codec(
         size = u64::from_le_bytes(ds64[8..16].try_into().unwrap());
     }
     let file_len = source.seek(SeekFrom::End(0))?;
-    // 0xFFFFFFFF : taille inconnue (flux écrit au fil de l'eau), jusqu'à la fin physique.
-    if header.starts_with(b"RIFF") && size == u64::from(u32::MAX) {
+    // 0 ou 0xFFFFFFFF : taille inconnue (flux écrit au fil de l'eau), jusqu'à la fin physique.
+    if size == 0 || (header.starts_with(b"RIFF") && size == u64::from(u32::MAX)) {
         size = file_len.saturating_sub(start + 8);
     }
-    let end = start
+    let declared_end = start
         .checked_add(8)
         .and_then(|value| value.checked_add(size))
         .ok_or_else(|| invalid("Taille RIFF trop grande"))?;
-    if end > file_len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "RIFF dépasse la fin du fichier",
-        ));
-    }
+    // Fichier tronqué (copie interrompue) : lu jusqu'à sa fin réelle.
+    let truncated = declared_end > file_len;
+    let end = declared_end.min(file_len);
     let mut position = start + 12;
     for _ in 0..MAX_CHUNKS {
         if position == end {
             return Ok(AudioCodec::Unknown);
         }
         if position > end || end - position < 8 {
-            return Err(invalid("En-tête de chunk WAVE incomplet"));
+            let kind = if truncated { io::ErrorKind::UnexpectedEof } else { io::ErrorKind::InvalidData };
+            return Err(io::Error::new(kind, "En-tête de chunk WAVE incomplet"));
         }
         let mut chunk = [0; 8];
         source.seek(SeekFrom::Start(position))?;
@@ -67,7 +65,12 @@ pub(crate) fn read_wave_codec(
             .and_then(|value| value.checked_add(length & 1))
             .ok_or_else(|| invalid("Taille de chunk WAVE trop grande"))?;
         if next > end {
-            return Err(invalid("Chunk WAVE hors des limites RIFF"));
+            // Données coupées par la fin du fichier : rien ne peut les suivre.
+            if &chunk[..4] == b"data" {
+                return Ok(AudioCodec::Unknown);
+            }
+            let kind = if truncated { io::ErrorKind::UnexpectedEof } else { io::ErrorKind::InvalidData };
+            return Err(io::Error::new(kind, "Chunk WAVE hors des limites RIFF"));
         }
         if &chunk[..4] == b"fmt " {
             let (codec, spdif_candidate) = read_fmt_codec(source, length)?;
@@ -159,21 +162,25 @@ pub(crate) fn read_fmt_codec(source: &mut impl Read, length: u64) -> io::Result<
     if codec_tag == 0x2000 {
         return Ok((AudioCodec::Ac3, false));
     }
+    let channels = u16::from_le_bytes([format[2], format[3]]);
+    let rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+    let align = u16::from_le_bytes([format[12], format[13]]);
+    let bits = u16::from_le_bytes([format[14], format[15]]);
+    // ADPCM Microsoft (2) et IMA (0x11) : blocs de `align` octets, 4 bits par échantillon.
+    if matches!(codec_tag, 2 | 0x11) {
+        let readable = (1..=2).contains(&channels) && rate > 0 && bits == 4 && align > 0;
+        return Ok((if readable { AudioCodec::Adpcm } else { AudioCodec::Unknown }, false));
+    }
     if !matches!(codec_tag, 1 | 3 | 6 | 7) {
         return Ok((AudioCodec::Unknown, false));
     }
-
-    let channels = u16::from_le_bytes([format[2], format[3]]);
-    let rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
-    let byte_rate = u32::from_le_bytes(format[8..12].try_into().unwrap());
-    let align = u16::from_le_bytes([format[12], format[13]]);
-    let bits = u16::from_le_bytes([format[14], format[15]]);
+    // Le champ octets par seconde, souvent faux, est ignoré ; une résolution qui n'est pas un
+    // multiple de 8 (20 bits) occupe le conteneur d'octets entiers qui la suit.
     if channels == 0
         || rate == 0
         || bits == 0
-        || bits % 8 != 0
-        || u64::from(align) != u64::from(channels) * u64::from(bits / 8)
-        || u64::from(byte_rate) != u64::from(rate) * u64::from(align)
+        || bits > 64
+        || u64::from(align) != u64::from(channels) * u64::from(bits.div_ceil(8))
         || valid_bits.is_some_and(|value| value > bits)
     {
         return Err(invalid("Paramètres PCM WAVE incohérents"));

@@ -28,9 +28,9 @@ pub(crate) struct OggStreamStart {
     pub data_offset: u64,
 }
 
-/// Lit les pages BOS du début du fichier.
-pub(crate) fn read_ogg_stream_start(reader: &mut OggReader) -> io::Result<OggStreamStart> {
-    reader.reposition(0)?;
+/// Lit les pages BOS qui commencent à `from` : début du fichier, ou d'un maillon chaîné.
+pub(crate) fn read_ogg_stream_start(reader: &mut OggReader, from: u64) -> io::Result<OggStreamStart> {
+    reader.reposition(from)?;
     let mut streams = Vec::new();
     loop {
         let Some(page) = reader.next_page()? else {

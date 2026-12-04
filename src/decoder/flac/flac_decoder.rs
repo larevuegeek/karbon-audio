@@ -270,7 +270,9 @@ impl FlacDecoder {
         if target - low.1 <= u64::from(self.info.sample_rate) {
             return Ok(low);
         }
-        let mut high = self.file_len;
+        // Longueur inconnue (fichier en téléchargement) : une dichotomie attendrait la fin du
+        // fichier ; les trames sont parcourues depuis le point trouvé.
+        let mut high = if self.file_len == u64::MAX { low.0 } else { self.file_len };
         while high > low.0 && high - low.0 > BISECTION_STOP {
             let middle = low.0 + (high - low.0) / 2;
             match self.frame_after(middle)? {
