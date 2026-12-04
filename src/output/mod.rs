@@ -1,7 +1,12 @@
 //! Lecture sur carte son : contrat commun, conversions de formats et un backend par système.
 mod audio_output;
+// Décisions et rendu temps réel de la sortie CoreAudio exclusive : purs, testés partout.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod coreaudio_plan;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod coreaudio_render;
 mod dop_encoder;
-#[cfg_attr(target_os = "macos", allow(dead_code))] // CoreAudio passe toujours par le mixeur flottant
+#[cfg_attr(target_os = "macos", allow(dead_code))] // CoreAudio n'en prend que `hardware_rate`
 mod format_candidates;
 mod output_factory;
 mod period_buffer;

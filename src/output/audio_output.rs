@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 
 /// Codage d'un échantillon tel que le périphérique le reçoit (toujours petit-boutiste).
-#[cfg_attr(target_os = "macos", allow(dead_code))] // CoreAudio passe toujours par le mixeur flottant
+#[cfg_attr(target_os = "macos", allow(dead_code))] // CoreAudio reçoit toujours du Float32
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HardwareSample {
@@ -182,7 +182,6 @@ pub(crate) fn output_unsupported(message: impl Into<String>) -> io::Error {
 }
 
 /// Fréquence PCM qui porte un flux DSD en DoP : 16 bits DSD par trame PCM.
-#[cfg_attr(target_os = "macos", allow(dead_code))] // pas de DoP via CoreAudio
 pub fn dop_pcm_rate(dsd_bit_rate: u32) -> u32 {
     dsd_bit_rate / 16
 }

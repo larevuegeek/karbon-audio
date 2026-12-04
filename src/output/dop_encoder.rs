@@ -4,6 +4,11 @@
 //! occupe les bits 15..8. La fréquence PCM vaut donc le débit DSD / 16 (DSD64 → 176 400 Hz).
 //! Le convertisseur du DAC reconnaît les marqueurs et restitue le DSD natif ; tout traitement
 //! (volume, rééchantillonnage, mixage) détruirait les marqueurs : DoP exige un chemin bit-perfect.
+//!
+//! En `F32Le` (IOProc CoreAudio), le mot signé de 24 bits `w` devient `w / 2^23` : valeur
+//! exacte (la mantisse d'un f32 fait 24 bits), bornée à ±0,05 par les marqueurs, et que le HAL
+//! reconvertit à l'identique vers l'entier du DAC (multiplication par une puissance de deux).
+//! Aucun volume ni gain n'est appliqué sur ce chemin.
 
 use super::audio_output::{HardwareSample, output_unsupported};
 use crate::decoder::AudioBlock;
@@ -27,7 +32,7 @@ pub struct DopEncoder {
 impl DopEncoder {
     pub fn new(channels: usize, target: HardwareSample) -> io::Result<Self> {
         match target {
-            HardwareSample::S24Packed | HardwareSample::S24In32Low | HardwareSample::S32Le => Ok(Self {
+            HardwareSample::S24Packed | HardwareSample::S24In32Low | HardwareSample::S32Le | HardwareSample::F32Le => Ok(Self {
                 channels,
                 target,
                 next_first: true,
@@ -35,7 +40,7 @@ impl DopEncoder {
                 has_pending: false,
             }),
             _ => Err(output_unsupported(
-                "DoP exige un conteneur entier d'au moins 24 bits (S24_3LE, S24LE ou S32LE)",
+                "DoP exige un conteneur d'au moins 24 bits (S24_3LE, S24LE, S32LE ou F32LE exact)",
             )),
         }
     }
@@ -48,7 +53,7 @@ impl DopEncoder {
     /// Encode les bits DSD du bloc à partir de `offset` (multiple de 8). Renvoie
     /// `(bits DSD consommés par canal, trames PCM écrites)`.
     pub fn encode(&mut self, block: &AudioBlock<'_>, offset: usize, out: &mut [u8]) -> io::Result<(usize, usize)> {
-        if offset % 8 != 0 {
+        if !offset.is_multiple_of(8) {
             return Err(output_unsupported("Position DSD non alignée sur un octet"));
         }
         let frame_bytes = self.target.bytes() * self.channels;
@@ -118,7 +123,7 @@ impl DopEncoder {
     }
 
     fn take_marker(&mut self) -> u8 {
-        let marker = if self.next_first { DOP_MARKER_FIRST } else { DOP_MARKER_SECOND };
+        let marker = dop_marker(self.next_first);
         self.next_first = !self.next_first;
         marker
     }
@@ -128,10 +133,31 @@ impl DopEncoder {
         match self.target {
             HardwareSample::S24Packed => out[..3].copy_from_slice(&[second, first, marker]),
             HardwareSample::S24In32Low => out[..4].copy_from_slice(&[second, first, marker, 0]),
+            HardwareSample::F32Le => out[..4].copy_from_slice(&dop_word_f32(marker, first, second).to_le_bytes()),
             // 24 utiles dans le haut du mot de 32 bits (format WASAPI).
             _ => out[..4].copy_from_slice(&[0, second, first, marker]),
         }
     }
+}
+
+/// Pleine échelle d'un mot de 24 bits signé.
+const WORD_SCALE: f32 = 8_388_608.0;
+
+/// Mot DoP `marker | first | second` (24 bits signés) en flottant exact : `w / 2^23`.
+pub fn dop_word_f32(marker: u8, first: u8, second: u8) -> f32 {
+    let word = i32::from_be_bytes([marker, first, second, 0]) >> 8;
+    word as f32 / WORD_SCALE
+}
+
+/// Remplace le marqueur d'un mot DoP flottant, sans toucher aux 16 bits DSD.
+pub fn restamp_dop_f32(sample: f32, marker: u8) -> f32 {
+    let [_, _, first, second] = ((sample * WORD_SCALE) as i32).to_be_bytes();
+    dop_word_f32(marker, first, second)
+}
+
+/// Marqueur de la trame suivante : `true` = 0x05.
+pub fn dop_marker(first: bool) -> u8 {
+    if first { DOP_MARKER_FIRST } else { DOP_MARKER_SECOND }
 }
 
 #[cfg(test)]

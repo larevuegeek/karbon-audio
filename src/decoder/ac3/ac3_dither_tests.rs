@@ -1,6 +1,8 @@
 use super::*;
 
 #[test]
+// 0,7071 : borne documentée du dither (arrondie), pas une approximation de 1/√2.
+#[allow(clippy::approx_constant)]
 fn values_stay_within_their_documented_ranges() {
     let mut random = Ac3Random::new();
     for _ in 0..100_000 {

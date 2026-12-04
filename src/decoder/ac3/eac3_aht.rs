@@ -133,6 +133,8 @@ pub(super) fn read_aht_mantissas(
 
 /// DCT inverse (§ E.2.4.5) : C(m) = √2 · Σ R_j X(j) cos(π j (2m + 1) / 12), R_0 = 1/√2.
 /// Matrice précalculée (double précision, arrondie à 9 décimales).
+// Table homogène recopiée de la norme : 1/√2 et √2 y restent écrits en décimal.
+#[allow(clippy::approx_constant)]
 const IDCT_MATRIX: [[f32; 6]; 6] = [
     [1.000000000, 1.366025404, 1.224744871, 1.000000000, 0.707106781, 0.366025404],
     [1.000000000, 1.000000000, 0.000000000, -1.000000000, -1.414213562, -1.000000000],

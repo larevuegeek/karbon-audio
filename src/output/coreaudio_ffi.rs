@@ -2,11 +2,16 @@
 //!
 //! - AudioToolbox (AudioQueue) : file de tampons alimentée par nous, consommée par un thread
 //!   interne qui nous rend chaque tampon joué par un rappel (callback).
-//! - CoreAudio (AudioObject) : énumération des périphériques et réglage de leur fréquence.
+//! - CoreAudio (AudioObject) : énumération des périphériques, fréquences, hog mode, flux et
+//!   formats physiques, et IOProc branché directement sur le périphérique (chemin exclusif).
 //! - CoreFoundation : chaînes CFString (noms, identifiants UID).
 
+use super::coreaudio_plan::{
+    FLAG_IS_FLOAT, FLAG_IS_PACKED, FLAG_IS_SIGNED_INTEGER, FORMAT_LINEAR_PCM, RangedFormat, StreamDescription,
+};
 use std::ffi::{CString, c_char, c_void};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,17 +21,35 @@ type AudioQueueRef = *mut c_void;
 type CfStringRef = *const c_void;
 type AudioObjectId = u32;
 
+/// `StreamDescription` a la disposition exacte d'`AudioStreamBasicDescription`.
+type AudioStreamBasicDescription = StreamDescription;
+
 #[repr(C)]
-struct AudioStreamBasicDescription {
-    sample_rate: f64,
-    format_id: u32,
-    format_flags: u32,
-    bytes_per_packet: u32,
-    frames_per_packet: u32,
-    bytes_per_frame: u32,
-    channels_per_frame: u32,
-    bits_per_channel: u32,
-    reserved: u32,
+#[derive(Clone, Copy, Default)]
+struct AudioValueRange {
+    minimum: f64,
+    maximum: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AudioStreamRangedDescription {
+    format: AudioStreamBasicDescription,
+    sample_rate_range: AudioValueRange,
+}
+
+#[repr(C)]
+struct AudioBuffer {
+    number_channels: u32,
+    data_byte_size: u32,
+    data: *mut c_void,
+}
+
+/// Liste de taille variable : `number_buffers` éléments à partir de `buffers`.
+#[repr(C)]
+struct AudioBufferList {
+    number_buffers: u32,
+    buffers: [AudioBuffer; 1],
 }
 
 #[repr(C)]
@@ -72,6 +95,18 @@ struct PropertyAddress {
 }
 
 type OutputCallback = unsafe extern "C" fn(user: *mut c_void, queue: AudioQueueRef, buffer: *mut AudioQueueBuffer);
+
+type DeviceIoProc = unsafe extern "C" fn(
+    device: AudioObjectId,
+    now: *const AudioTimeStamp,
+    input: *const AudioBufferList,
+    input_time: *const AudioTimeStamp,
+    output: *mut AudioBufferList,
+    output_time: *const AudioTimeStamp,
+    client: *mut c_void,
+) -> OsStatus;
+/// `AudioDeviceIOProcID` : pointeur opaque rendu par le HAL.
+type IoProcId = *mut c_void;
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
@@ -121,6 +156,10 @@ unsafe extern "C" {
         size: u32,
         data: *const c_void,
     ) -> OsStatus;
+    fn AudioDeviceCreateIOProcID(device: AudioObjectId, proc_: DeviceIoProc, client: *mut c_void, id: *mut IoProcId) -> OsStatus;
+    fn AudioDeviceDestroyIOProcID(device: AudioObjectId, id: IoProcId) -> OsStatus;
+    fn AudioDeviceStart(device: AudioObjectId, id: IoProcId) -> OsStatus;
+    fn AudioDeviceStop(device: AudioObjectId, id: IoProcId) -> OsStatus;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -135,10 +174,6 @@ const fn four_cc(code: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*code)
 }
 
-const FORMAT_LINEAR_PCM: u32 = four_cc(b"lpcm");
-const FLAG_IS_FLOAT: u32 = 1;
-const FLAG_IS_SIGNED_INTEGER: u32 = 4;
-const FLAG_IS_PACKED: u32 = 8;
 const SYSTEM_OBJECT: AudioObjectId = 1;
 const SCOPE_GLOBAL: u32 = four_cc(b"glob");
 const SCOPE_OUTPUT: u32 = four_cc(b"outp");
@@ -149,6 +184,17 @@ const DEVICE_STREAMS: u32 = four_cc(b"stm#");
 const OBJECT_NAME: u32 = four_cc(b"lnam");
 const DEVICE_UID: u32 = four_cc(b"uid ");
 const DEVICE_NOMINAL_RATE: u32 = four_cc(b"nsrt");
+/// Fréquences nominales déclarées : en scope GLOBAL (en scope Output, la liste est vide).
+const DEVICE_AVAILABLE_RATES: u32 = four_cc(b"nsr#");
+const DEVICE_HOG_MODE: u32 = four_cc(b"oink");
+const DEVICE_BUFFER_FRAME_SIZE: u32 = four_cc(b"fsiz");
+const DEVICE_STREAM_CONFIGURATION: u32 = four_cc(b"slay");
+const DEVICE_IS_ALIVE: u32 = four_cc(b"livn");
+const STREAM_PHYSICAL_FORMAT: u32 = four_cc(b"pft ");
+/// Formats physiques avec leur plage de fréquences (`'pft#'`, l'ancien sélecteur, ne
+/// renvoie que des AudioStreamBasicDescription simples).
+const STREAM_AVAILABLE_PHYSICAL_FORMATS: u32 = four_cc(b"pfta");
+const STREAM_VIRTUAL_FORMAT: u32 = four_cc(b"sfmt");
 const QUEUE_CURRENT_DEVICE: u32 = four_cc(b"aqcd");
 const CF_UTF8: u32 = 0x0800_0100;
 
@@ -234,6 +280,32 @@ fn property<T: Copy>(object: AudioObjectId, selector: u32, scope: u32, empty: T)
     Ok(value)
 }
 
+/// Lit une propriété de taille variable en tableau de `T` (structures `#[repr(C)]`).
+fn property_list<T: Copy + Default>(object: AudioObjectId, selector: u32, scope: u32) -> io::Result<Vec<T>> {
+    let size = property_size(object, selector, scope)? as usize;
+    let mut list = vec![T::default(); size / size_of::<T>()];
+    let address = address(selector, scope);
+    let mut bytes = (list.len() * size_of::<T>()) as u32;
+    // SAFETY : `list` offre `bytes` octets en écriture, alignés pour `T` ; le HAL écrit des
+    // éléments de ce type pour ce sélecteur et renvoie la taille réellement écrite.
+    let status = unsafe {
+        AudioObjectGetPropertyData(object, &address, 0, ptr::null(), &mut bytes, list.as_mut_ptr() as *mut c_void)
+    };
+    check("Lecture de propriété", status)?;
+    list.truncate(bytes as usize / size_of::<T>());
+    Ok(list)
+}
+
+/// Écrit une propriété de taille fixe `T`.
+fn set_property<T: Copy>(object: AudioObjectId, selector: u32, scope: u32, value: &T, context: &str) -> io::Result<()> {
+    let address = address(selector, scope);
+    // SAFETY : `value` offre exactement `size_of::<T>()` octets en lecture, du type attendu.
+    let status = unsafe {
+        AudioObjectSetPropertyData(object, &address, 0, ptr::null(), size_of::<T>() as u32, value as *const T as *const c_void)
+    };
+    check(context, status)
+}
+
 /// Périphérique CoreAudio : identifiant numérique, UID stable, nom.
 pub(super) struct DeviceInfo {
     pub id: u32,
@@ -281,6 +353,198 @@ pub(super) fn set_nominal_rate(device: u32, rate: f64) -> io::Result<()> {
         AudioObjectSetPropertyData(device, &address, 0, ptr::null(), size_of::<f64>() as u32, &rate as *const f64 as *const c_void)
     };
     check("Réglage de la fréquence du périphérique", status)
+}
+
+/// Fréquences nominales déclarées, en plages `(min, max)` (scope GLOBAL).
+pub(super) fn available_nominal_rates(device: u32) -> io::Result<Vec<(f64, f64)>> {
+    let ranges: Vec<AudioValueRange> = property_list(device, DEVICE_AVAILABLE_RATES, SCOPE_GLOBAL)?;
+    Ok(ranges.iter().map(|range| (range.minimum, range.maximum)).collect())
+}
+
+/// Processus qui détient le hog mode, -1 si le périphérique est libre.
+pub(super) fn hog_owner(device: u32) -> io::Result<i32> {
+    property(device, DEVICE_HOG_MODE, SCOPE_GLOBAL, -1i32)
+}
+
+/// Bascule le hog mode : le HAL ignore la valeur écrite, il le donne au processus appelant
+/// si le périphérique est libre, et le rend s'il le détient déjà. Renvoie le nouveau détenteur.
+pub(super) fn toggle_hog_mode(device: u32) -> io::Result<i32> {
+    set_property(device, DEVICE_HOG_MODE, SCOPE_GLOBAL, &(std::process::id() as i32), "Hog mode")?;
+    hog_owner(device)
+}
+
+/// Flux de sortie du périphérique, dans l'ordre des tampons remis à l'IOProc.
+pub(super) fn output_streams(device: u32) -> io::Result<Vec<u32>> {
+    property_list(device, DEVICE_STREAMS, SCOPE_OUTPUT)
+}
+
+/// Canaux de chaque tampon de sortie (`kAudioDevicePropertyStreamConfiguration`).
+pub(super) fn output_stream_channels(device: u32) -> io::Result<Vec<u32>> {
+    // Tampon d'u64 : alignement suffisant pour AudioBufferList (qui contient des pointeurs).
+    let size = property_size(device, DEVICE_STREAM_CONFIGURATION, SCOPE_OUTPUT)? as usize;
+    if size < size_of::<AudioBufferList>() {
+        return Ok(Vec::new());
+    }
+    let mut storage = vec![0u64; size.div_ceil(8)];
+    let address = address(DEVICE_STREAM_CONFIGURATION, SCOPE_OUTPUT);
+    let mut bytes = size as u32;
+    // SAFETY : `storage` offre au moins `size` octets alignés sur 8 ; on ne lit ensuite que
+    // les `number_buffers` éléments qui tiennent dans les octets écrits.
+    unsafe {
+        check(
+            "Configuration des flux",
+            AudioObjectGetPropertyData(device, &address, 0, ptr::null(), &mut bytes, storage.as_mut_ptr() as *mut c_void),
+        )?;
+        let list = storage.as_ptr() as *const AudioBufferList;
+        let header = size_of::<AudioBufferList>() - size_of::<AudioBuffer>();
+        let fit = (bytes as usize).saturating_sub(header) / size_of::<AudioBuffer>();
+        let count = ((*list).number_buffers as usize).min(fit);
+        let first = ptr::addr_of!((*list).buffers) as *const AudioBuffer;
+        Ok((0..count).map(|index| (*first.add(index)).number_channels).collect())
+    }
+}
+
+pub(super) fn buffer_frame_size(device: u32) -> io::Result<u32> {
+    property(device, DEVICE_BUFFER_FRAME_SIZE, SCOPE_GLOBAL, 0u32)
+}
+
+/// Faux si le périphérique a disparu (DAC débranché) ou ne répond plus.
+pub(super) fn device_is_alive(device: u32) -> bool {
+    property(device, DEVICE_IS_ALIVE, SCOPE_GLOBAL, 0u32).is_ok_and(|alive| alive != 0)
+}
+
+pub(super) fn physical_format(stream: u32) -> io::Result<StreamDescription> {
+    property(stream, STREAM_PHYSICAL_FORMAT, SCOPE_GLOBAL, StreamDescription::default())
+}
+
+/// Règle le format physique du flux (asynchrone côté matériel, comme la fréquence).
+pub(super) fn set_physical_format(stream: u32, format: &StreamDescription) -> io::Result<()> {
+    set_property(stream, STREAM_PHYSICAL_FORMAT, SCOPE_GLOBAL, format, "Réglage du format physique")
+}
+
+/// Format remis à l'IOProc (normalement Float32 entrelacé).
+pub(super) fn virtual_format(stream: u32) -> io::Result<StreamDescription> {
+    property(stream, STREAM_VIRTUAL_FORMAT, SCOPE_GLOBAL, StreamDescription::default())
+}
+
+pub(super) fn available_physical_formats(stream: u32) -> io::Result<Vec<RangedFormat>> {
+    let list: Vec<AudioStreamRangedDescription> = property_list(stream, STREAM_AVAILABLE_PHYSICAL_FORMATS, SCOPE_GLOBAL)?;
+    Ok(list
+        .iter()
+        .map(|ranged| RangedFormat {
+            format: ranged.format,
+            rate_min: ranged.sample_rate_range.minimum,
+            rate_max: ranged.sample_rate_range.maximum,
+        })
+        .collect())
+}
+
+// --- IOProc (accès direct au périphérique) -------------------------------------------------
+
+/// Rendu appelé par le thread temps réel du HAL : tampon Float32 entrelacé et nombre de
+/// canaux du flux choisi. Ne doit ni allouer ni bloquer.
+pub(super) type RenderFn = Box<dyn FnMut(&mut [f32], usize) + Send>;
+
+struct IoContext {
+    stream_index: usize,
+    render: RenderFn,
+}
+
+/// Rappel du HAL : le flux choisi est rendu, les autres flux de sortie reçoivent du silence.
+unsafe extern "C" fn device_io_proc(
+    _device: AudioObjectId,
+    _now: *const AudioTimeStamp,
+    _input: *const AudioBufferList,
+    _input_time: *const AudioTimeStamp,
+    output: *mut AudioBufferList,
+    _output_time: *const AudioTimeStamp,
+    client: *mut c_void,
+) -> OsStatus {
+    if output.is_null() || client.is_null() {
+        return 0;
+    }
+    // SAFETY : `client` est l'IoContext de l'IoProc, vivant jusqu'après AudioDeviceDestroyIOProcID ;
+    // le HAL appelle l'IOProc depuis un seul thread à la fois. `output` est une liste valide de
+    // `number_buffers` tampons dont `data` couvre `data_byte_size` octets de Float32.
+    unsafe {
+        let context = &mut *(client as *mut IoContext);
+        let count = (*output).number_buffers as usize;
+        let first = ptr::addr_of_mut!((*output).buffers) as *mut AudioBuffer;
+        for index in 0..count {
+            let buffer = &mut *first.add(index);
+            if buffer.data.is_null() {
+                continue;
+            }
+            let samples = buffer.data_byte_size as usize / size_of::<f32>();
+            let data = std::slice::from_raw_parts_mut(buffer.data as *mut f32, samples);
+            if index == context.stream_index {
+                let channels = buffer.number_channels as usize;
+                let render = &mut context.render;
+                // Une panique ne doit pas traverser la frontière C : silence à la place.
+                if catch_unwind(AssertUnwindSafe(|| render(data, channels))).is_err() {
+                    data.fill(0.0);
+                }
+            } else {
+                data.fill(0.0);
+            }
+        }
+    }
+    0
+}
+
+/// IOProc enregistré sur un périphérique ; arrêté puis détruit au `Drop`.
+pub(super) struct IoProc {
+    device: AudioObjectId,
+    id: IoProcId,
+    context: *mut IoContext,
+    running: bool,
+}
+
+// SAFETY : l'IoContext n'est touché que par le thread du HAL tant que l'IOProc existe, puis
+// libéré par `Drop` après sa destruction ; le rendu est `Send`.
+unsafe impl Send for IoProc {}
+
+impl IoProc {
+    pub fn new(device: u32, stream_index: usize, render: RenderFn) -> io::Result<Self> {
+        let context = Box::into_raw(Box::new(IoContext { stream_index, render }));
+        let mut id: IoProcId = ptr::null_mut();
+        // SAFETY : `context` reste valide jusqu'à la destruction de l'IOProc (Drop).
+        let status = unsafe { AudioDeviceCreateIOProcID(device, device_io_proc, context as *mut c_void, &mut id) };
+        if status != 0 || id.is_null() {
+            // SAFETY : l'IOProc n'a pas été créé, personne d'autre ne tient `context`.
+            drop(unsafe { Box::from_raw(context) });
+            return Err(status_error("Création de l'IOProc", status));
+        }
+        Ok(Self { device, id, context, running: false })
+    }
+
+    pub fn start(&mut self) -> io::Result<()> {
+        // SAFETY : IOProc valide sur ce périphérique.
+        check("Démarrage du périphérique", unsafe { AudioDeviceStart(self.device, self.id) })?;
+        self.running = true;
+        Ok(())
+    }
+
+    /// Arrête l'IOProc ; au retour, le HAL ne l'appelle plus.
+    pub fn stop(&mut self) -> io::Result<()> {
+        if !self.running {
+            return Ok(());
+        }
+        self.running = false;
+        // SAFETY : IOProc valide sur ce périphérique.
+        check("Arrêt du périphérique", unsafe { AudioDeviceStop(self.device, self.id) })
+    }
+}
+
+impl Drop for IoProc {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        // SAFETY : IOProc arrêté puis détruit : plus aucun appel ne touche `context`, libéré une fois.
+        unsafe {
+            AudioDeviceDestroyIOProcID(self.device, self.id);
+            drop(Box::from_raw(self.context));
+        }
+    }
 }
 
 // --- File de lecture -----------------------------------------------------------------------

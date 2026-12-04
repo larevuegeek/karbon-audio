@@ -41,6 +41,8 @@ fn band_energy(
 ) {
     const WINDOW_SIZE: usize = 480;
     const STEP: usize = 120;
+    // Valeur de π du décodeur de référence, pour reproduire sa fenêtre à l'identique.
+    #[allow(clippy::approx_constant)]
     let pi = 3.141_592_65f32;
     let window: Vec<f32> = (0..WINDOW_SIZE)
         .map(|j| 0.5 - 0.5 * (f64::from((2.0 * pi / (WINDOW_SIZE - 1) as f32) * j as f32)).cos() as f32)
