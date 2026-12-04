@@ -5,7 +5,7 @@
 
 use super::play_queue::QueueItemId;
 use super::sample_chunk::{SampleChunk, TrackInfo};
-use crate::decoder::{AudioDecoder, AudioPlanes, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_decoder, open_audio_decoder_from, open_audio_track};
+use crate::decoder::{AudioDecoder, AudioPlanes, AudioSpec, DecoderOptions, SampleFormat, StreamInput, StreamKind, TrackId, open_audio_decoder, open_audio_decoder_from, open_audio_track, open_stream_decoder};
 use crate::resampler::{AudioResampler, ResamplerQuality};
 use crate::tags::{Tags, read_tags, read_tags_from, read_track_tags};
 use crate::transcoder::DsdPcmDecoder;
@@ -14,6 +14,11 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Sources fournies par l'application : pour un chemin qu'elle reconnaît (radio en cours,
+/// fichier encore en téléchargement), le flux à lire à la place du fichier ; `None` : lu
+/// depuis le disque comme d'habitude.
+pub type SourceProvider = Arc<dyn Fn(&Path) -> Option<io::Result<StreamInput>> + Send + Sync>;
+
 /// Piste ouverte, pas encore jouée.
 pub(super) struct PreparedTrack {
     pub path: PathBuf,
@@ -21,28 +26,37 @@ pub(super) struct PreparedTrack {
     pub tags: Tags,
     /// Octets gardés en mémoire (0 : lue depuis le disque).
     pub preloaded: u64,
+    /// Flux en direct : pas de déplacement, une reprise rouvre le flux.
+    pub live: bool,
 }
 
 /// Ouvre une piste ; si elle tient dans `preload_budget`, le fichier entier est lu en
 /// mémoire d'abord (le décodage ne touche alors plus le disque ni le réseau). Une piste
 /// d'image SACD se lit toujours depuis le disque (l'image fait plusieurs gigaoctets).
-pub(super) fn prepare_track(path: &Path, track: TrackId, preload_budget: u64) -> io::Result<PreparedTrack> {
+pub(super) fn prepare_track(path: &Path, track: TrackId, preload_budget: u64, sources: Option<&SourceProvider>) -> io::Result<PreparedTrack> {
     let with_path = |error: io::Error| io::Error::new(error.kind(), format!("{} : {error}", path.display()));
     if track != TrackId::WHOLE {
         let decoder = open_audio_track(path, track, DecoderOptions::default()).map_err(with_path)?;
         let tags = read_track_tags(path, track).unwrap_or_default();
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0 });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0, live: false });
+    }
+    // Flux de l'application : ni préchargement ni tags (la fin n'est pas encore arrivée).
+    if let Some(input) = sources.and_then(|provider| provider(path)) {
+        let input = input.map_err(with_path)?;
+        let live = input.kind == StreamKind::Live;
+        let decoder = open_stream_decoder(input, DecoderOptions::default()).map_err(with_path)?;
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags: Tags::default(), preloaded: 0, live });
     }
     let size = fs::metadata(path).map_err(with_path)?.len();
     if preload_budget > 0 && size <= preload_budget {
         let bytes = fs::read(path).map_err(with_path)?;
         let tags = read_tags_from(Cursor::new(bytes.as_slice())).unwrap_or_default();
         let decoder = open_audio_decoder_from(Box::new(Cursor::new(bytes)), DecoderOptions::default()).map_err(with_path)?;
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: size });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: size, live: false });
     }
     let decoder = open_audio_decoder(path, DecoderOptions::default()).map_err(with_path)?;
     let tags = read_tags(path).unwrap_or_default();
-    Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0 })
+    Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0, live: false })
 }
 
 /// Conversions imposées par la sortie, apprises à l'ouverture du périphérique.
@@ -121,7 +135,7 @@ impl TrackSource {
         let spec = if processed { AudioSpec { sample_rate: target_rate, channels: out_channels, format: SampleFormat::Float } } else { source };
         let total_frames = decoder.total_frames().map(|frames| frames * u64::from(target_rate) / u64::from(source.sample_rate.max(1)));
         Ok(Self {
-            info: Arc::new(TrackInfo { id, item, path: prepared.path, spec, total_frames }),
+            info: Arc::new(TrackInfo { id, item, path: prepared.path, spec, total_frames, live: prepared.live }),
             decoder,
             gain,
             resampler,

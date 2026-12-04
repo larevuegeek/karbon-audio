@@ -65,7 +65,15 @@ impl MpegAudioDecoder {
     }
 
     pub fn from_source(source: Box<dyn ReadSeek>, options: DecoderOptions) -> io::Result<Self> {
-        let mut reader = MpegAudioReader::open(source)?;
+        Self::open_reader(MpegAudioReader::open(source)?, options)
+    }
+
+    /// Flux (radio, fichier en téléchargement), pris au besoin en cours de route.
+    pub(crate) fn from_stream(source: Box<dyn ReadSeek>, options: DecoderOptions) -> io::Result<Self> {
+        Self::open_reader(MpegAudioReader::open_with(source, true)?, options)
+    }
+
+    fn open_reader(mut reader: MpegAudioReader, options: DecoderOptions) -> io::Result<Self> {
         let audio_offset = reader.audio_offset();
         // Le format du flux est celui de la première trame audio, le layer celui de la
         // première trame lue (comme le lecteur de référence).
@@ -101,7 +109,7 @@ impl MpegAudioDecoder {
         };
         let audio_bytes = reader.data_end().saturating_sub(audio_offset);
         let estimated = total.or_else(|| {
-            (header.bitrate > 0).then(|| (u128::from(audio_bytes) * 8 * u128::from(header.sample_rate) / u128::from(header.bitrate)) as u64)
+            (header.bitrate > 0 && !reader.is_unbounded()).then(|| (u128::from(audio_bytes) * 8 * u128::from(header.sample_rate) / u128::from(header.bitrate)) as u64)
         });
         Ok(Self {
             frame: MpegFrameDecoder::new(&header),

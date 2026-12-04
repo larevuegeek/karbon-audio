@@ -14,6 +14,7 @@
 
 use super::decode_thread::{DecodeThread, RingState};
 use super::output_thread::{OutputOpener, OutputThread, system_opener};
+use super::track_source::SourceProvider;
 use super::play_queue::{QueueItem, QueueItemId, QueueModel, QueueSnapshot, RepeatMode, SharedQueue, lock};
 use crate::library::TrackRef;
 use super::player_events::{EventHub, EventSubscription};
@@ -26,6 +27,7 @@ use crate::output::{HardwareFormat, OutputOptions};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::dsp::{MAX_SPEED, MIN_SPEED, is_normal_speed};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -47,7 +49,14 @@ pub(super) enum PlayerCommand {
     SetReplayGain(ReplayGainSettings),
     SetCrossfade(Option<CrossfadeSettings>),
     SetEqualizer(Option<EqualizerSettings>),
+    SetSpeed(f32),
     Shutdown,
+}
+
+/// Vitesse ramenée dans les bornes ; 1 tout près de la normale (aucun traitement).
+pub(super) fn clamp_speed(speed: f32) -> f32 {
+    let speed = if speed.is_finite() { speed.clamp(MIN_SPEED, MAX_SPEED) } else { 1.0 };
+    if is_normal_speed(speed) { 1.0 } else { speed }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +98,8 @@ pub struct PlayerStatus {
     pub equalizer: Option<EqualizerSettings>,
     /// L'égaliseur agit sur ce qu'on entend (faux en DSD ou avec des réglages neutres).
     pub equalizer_active: bool,
+    /// Vitesse de lecture (1 : normale).
+    pub speed: f32,
     pub last_error: Option<String>,
 }
 
@@ -141,23 +152,35 @@ impl AudioPlayer {
     }
 
     pub fn with_options(options: PlayerOptions) -> io::Result<Self> {
-        Self::with_opener(options, system_opener())
+        Self::with_parts(options, system_opener(), None)
     }
 
+    /// Avec des sources fournies par l'application : pour les chemins qu'elle reconnaît
+    /// (radio en cours, fichier encore en téléchargement), le flux à lire à la place du
+    /// fichier. Un flux en direct n'a ni durée ni déplacement.
+    pub fn with_sources(options: PlayerOptions, sources: SourceProvider) -> io::Result<Self> {
+        Self::with_parts(options, system_opener(), Some(sources))
+    }
+
+    #[cfg(test)]
     pub(super) fn with_opener(options: PlayerOptions, opener: OutputOpener) -> io::Result<Self> {
+        Self::with_parts(options, opener, None)
+    }
+
+    pub(super) fn with_parts(options: PlayerOptions, opener: OutputOpener, sources: Option<SourceProvider>) -> io::Result<Self> {
         if let Some(settings) = &options.equalizer {
             settings.validate()?;
         }
         let (command_sender, command_receiver) = mpsc::channel();
         let (decode_sender, decode_receiver) = mpsc::channel();
-        let status = Arc::new(Mutex::new(PlayerStatus { volume: options.volume.clamp(0.0, 1.0), equalizer: options.equalizer.clone(), ..PlayerStatus::default() }));
+        let status = Arc::new(Mutex::new(PlayerStatus { volume: options.volume.clamp(0.0, 1.0), equalizer: options.equalizer.clone(), speed: clamp_speed(options.speed), ..PlayerStatus::default() }));
         let queue: SharedQueue = Arc::new(Mutex::new(QueueModel::default()));
         let events = Arc::new(EventHub::default());
         let default_events = Mutex::new(events.subscribe());
         let (filled_producer, filled_consumer) = spsc_queue::<SampleChunk>(RING_CHUNKS);
         let (free_producer, free_consumer) = spsc_queue::<SampleChunk>(RING_CHUNKS);
         let ring = Arc::new(RingState::new());
-        let decoder = DecodeThread::new(decode_receiver, Arc::clone(&events), Arc::clone(&status), Arc::clone(&queue), filled_producer, free_consumer, Arc::clone(&ring), options.clone());
+        let decoder = DecodeThread::new(decode_receiver, Arc::clone(&events), Arc::clone(&status), Arc::clone(&queue), filled_producer, free_consumer, Arc::clone(&ring), options.clone(), sources);
         let output = OutputThread::new(command_receiver, decode_sender, Arc::clone(&events), Arc::clone(&status), Arc::clone(&queue), filled_consumer, free_producer, Arc::clone(&ring), options, opener);
         let decode_thread = std::thread::Builder::new().name("karbon-audio-decode".into()).spawn(move || decoder.run())?;
         let _ = ring.decode_thread.set(decode_thread.thread().clone());
@@ -384,6 +407,12 @@ impl AudioPlayer {
             settings.validate()?;
         }
         self.send(PlayerCommand::SetEqualizer(settings))
+    }
+
+    /// Vitesse de lecture, de 0,5 à 3 (1 : normale), sans changer la hauteur ; entendue
+    /// aussitôt. Ignorée sur le DSD. La position suit la piste (elle avance plus vite).
+    pub fn set_speed(&self, speed: f32) -> io::Result<()> {
+        self.send(PlayerCommand::SetSpeed(speed))
     }
 
     // ----- État et événements -----

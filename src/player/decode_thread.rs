@@ -17,7 +17,7 @@ use super::player_events::EventHub;
 use super::player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};
 use super::sample_chunk::{ChunkKind, SampleChunk};
 use super::spsc_queue::{Consumer, Producer};
-use super::track_source::{OutputPlan, PreparedTrack, TrackSource, prepare_track, replay_gain_db};
+use super::track_source::{OutputPlan, PreparedTrack, SourceProvider, TrackSource, prepare_track, replay_gain_db};
 use super::{PlayerEvent, PlayerStatus};
 use crate::decoder::{AudioSpec, SampleFormat};
 use crate::tags::TagKey;
@@ -119,6 +119,8 @@ pub(super) struct DecodeThread {
     free: Consumer<SampleChunk>,
     ring: Arc<RingState>,
     options: PlayerOptions,
+    /// Flux fournis par l'application (radio, fichiers en téléchargement).
+    sources: Option<SourceProvider>,
     generation: u64,
     epoch: u64,
     current: Option<Active>,
@@ -154,6 +156,7 @@ impl DecodeThread {
         free: Consumer<SampleChunk>,
         ring: Arc<RingState>,
         options: PlayerOptions,
+        sources: Option<SourceProvider>,
     ) -> Self {
         Self {
             commands,
@@ -164,6 +167,7 @@ impl DecodeThread {
             free,
             ring,
             options,
+            sources,
             generation: 0,
             epoch: 0,
             current: None,
@@ -356,7 +360,7 @@ impl DecodeThread {
     fn take_prepared(&mut self, item: &QueueItem) -> io::Result<PreparedTrack> {
         match self.pending.take() {
             Some(pending) if pending.item == *item => pending.handle.join().unwrap_or_else(|_| Err(io::Error::other("Préparation interrompue"))),
-            _ => prepare_track(&item.path, item.track, 0),
+            _ => prepare_track(&item.path, item.track, 0, self.sources.as_ref()),
         }
     }
 
@@ -364,8 +368,10 @@ impl DecodeThread {
     fn open(&mut self, prepared: PreparedTrack, item: &QueueItem, frame: u64, previous_album: Option<&str>) -> io::Result<()> {
         let active = self.make_active(prepared, item, previous_album)?;
         self.current = Some(active);
+        // En direct, une reprise rouvre le flux là où l'application le donne.
         if frame > 0
             && let Some(active) = self.current.as_mut()
+            && !active.source.info.live
         {
             active.position = active.source.seek(frame)?;
         }
@@ -422,9 +428,10 @@ impl DecodeThread {
         }
         let budget = self.options.preload_bytes.saturating_sub(self.current_preloaded);
         let (path, track) = (next.path.clone(), next.track);
+        let sources = self.sources.clone();
         self.pending = std::thread::Builder::new()
             .name("karbon-audio-preload".into())
-            .spawn(move || prepare_track(&path, track, budget))
+            .spawn(move || prepare_track(&path, track, budget, sources.as_ref()))
             .ok()
             .map(|handle| Pending { item: next, handle });
     }

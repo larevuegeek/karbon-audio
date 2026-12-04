@@ -41,6 +41,8 @@ Writing covers the same formats (SACD images are read-only). It replaces the fie
   - PCM pause, seek and stop use 5 ms micro-fades;
   - optional equal-power crossfade (5 s, skipped within an album, PCM only).
 - **Parametric equalizer:** double-precision biquads (Audio EQ Cookbook) with peak, shelf, pass, notch and all-pass bands, per-channel bands, automatic anti-clipping preamp, 10-band graphic presets, and Equalizer APO / AutoEQ import and export. It is applied at the output, so changes are heard at once, with a 20 ms crossfade between settings. Neutral settings stay bit-perfect, and DSD is never equalized. HTTP streams can be equalized too.
+- **Playback speed:** 0.5× to 3× without changing the pitch (WSOLA time stretching, tuned for speech), applied at the output and heard at once. 1.0 stays bit-perfect, DSD is never stretched, and the position follows the track.
+- **Live and progressive sources:** web radio and files still downloading play through a `SourceProvider` (MP3, ADTS AAC, Ogg, FLAC; other formats when progressive). Small reads, the end of the file is never read ahead, and a stream joined midway locks onto the next frame.
 - **Integration:** `AudioPlayer` is a `Clone + Send + Sync` handle. Events come through subscriptions that can be read without waiting, with a timeout or with `.await`, under any async runtime. `serde` support is optional.
 - **Library:** a parallel, cancellable `LibraryScanner` skips unchanged files and yields one `LibraryTrack` per track, with the usual library-cache columns (title, artists, album, numbers, year, genre, duration, bitrate, format, MIME type, size, extra tags, cover). SACD images are expanded per track.
 - **HTTP streaming:** `open_stream` serves browser-friendly files as they are, with `Content-Length` and range support, and transcodes everything else (DSD, SACD, APE, WavPack, ALAC…) to FLAC on the fly. Rate and depth limits are optional. `StreamFormat::Aac` serves a lossy stream at a chosen bitrate instead, for mobile networks. `open_stream_for` does the same for a client that declares what it decodes (`ClientFormats::parse("flac, alac, dsd")`, or a UPnP renderer's MIME list): the file goes as is when the client plays it, otherwise FLAC, then WAVE, then AAC. A client can also cap the channel count (`stereo`, `channels=2`, or a MIME `channels=` parameter): a multichannel file (5.1 FLAC, DTS, SACD multichannel area…) is then never sent as is but folded down to stereo (ITU-R BS.775) in whatever format it is transcoded to. Browsers have no cap and get multichannel as is.
@@ -64,7 +66,7 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 A headless server can skip the sound card code:
 
 ```toml
-karbon-audio = { version = "0.2", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
+karbon-audio = { version = "0.3", default-features = false, features = ["transcode", "wma", "dts", "aac-ps34"] }
 ```
 
 Without `wma`, `dts` and `aac-ps34`, the build contains no LGPL code at all (see [License](#license)): WMA and DTS files are still probed and their tags read, but decoding them returns `Unsupported`, and HE-AAC v2 streams that use IPD/OPD or 34 bands are rendered with baseline Parametric Stereo.

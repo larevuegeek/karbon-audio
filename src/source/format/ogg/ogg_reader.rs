@@ -3,6 +3,7 @@
 
 use super::ogg_page::{OggPageCheck, OggPageHeader, check_ogg_page};
 use crate::decoder::ReadSeek;
+use crate::decoder::stream_input::STREAM_READ;
 use std::io::{self, SeekFrom};
 
 /// Lecture séquentielle par tranches de 256 Kio : peu d'appels, adapté aux partages réseau.
@@ -27,13 +28,20 @@ pub(crate) struct OggReader {
     buffer_offset: u64,
     end_of_file: bool,
     chunk: usize,
+    /// Flux au fil de l'eau : petites lectures.
+    stream: bool,
     /// Début, dans `buffer`, de la dernière page rendue.
     page_start: usize,
     page_len: usize,
 }
 
 impl OggReader {
-    pub(crate) fn new(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
+    pub(crate) fn new(source: Box<dyn ReadSeek>) -> io::Result<Self> {
+        Self::with_stream(source, false)
+    }
+
+    /// `stream` : flux (radio, fichier en téléchargement), lu par petites tranches.
+    pub(crate) fn with_stream(mut source: Box<dyn ReadSeek>, stream: bool) -> io::Result<Self> {
         let file_len = source.seek(SeekFrom::End(0))?;
         let mut reader = Self {
             source,
@@ -42,7 +50,8 @@ impl OggReader {
             start: 0,
             buffer_offset: 0,
             end_of_file: false,
-            chunk: OGG_STREAM_CHUNK,
+            chunk: if stream { STREAM_READ } else { OGG_STREAM_CHUNK },
+            stream,
             page_start: 0,
             page_len: 0,
         };
@@ -55,7 +64,11 @@ impl OggReader {
     }
 
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
-        self.chunk = chunk;
+        self.chunk = if self.stream { STREAM_READ } else { chunk };
+    }
+
+    pub(crate) fn is_stream(&self) -> bool {
+        self.stream
     }
 
     pub(crate) fn reposition(&mut self, offset: u64) -> io::Result<()> {

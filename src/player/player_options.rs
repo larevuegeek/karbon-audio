@@ -83,6 +83,8 @@ pub struct PlayerOptions {
     /// Égaliseur paramétrique (`None` : désactivé). Appliqué en sortie, entendu aussitôt ;
     /// jamais sur le DSD (bit-perfect gardé) ; neutre, il laisse les échantillons intacts.
     pub equalizer: Option<EqualizerSettings>,
+    /// Vitesse de lecture initiale, de 0,5 à 3 (1 : normale), sans changer la hauteur.
+    pub speed: f32,
 }
 
 impl Default for PlayerOptions {
@@ -99,6 +101,7 @@ impl Default for PlayerOptions {
             anti_pop: true,
             dop_preroll_ms: 100,
             equalizer: None,
+            speed: 1.0,
         }
     }
 }

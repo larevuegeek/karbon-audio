@@ -15,7 +15,7 @@
 //!   (0x69 en DoP : le DAC garde le DSD) ; au démarrage d'un flux DoP, un silence d'amorce
 //!   laisse le DAC reconnaître le DSD. Les silences ne comptent pas dans la position.
 
-use super::audio_player::{PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus};
+use super::audio_player::{PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus, clamp_speed};
 use super::decode_thread::{DecodeCommand, RingState};
 use super::equalizer_stage::EqualizerStage;
 use super::play_queue::{QueueItemId, SharedQueue, lock};
@@ -25,6 +25,7 @@ use super::sample_chunk::{ChunkData, ChunkKind, SampleChunk, TrackInfo};
 use super::spsc_queue::{Consumer, Producer};
 use super::track_source::OutputPlan;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
+use crate::dsp::TimeStretcher;
 use crate::output::{AudioOutput, OutputOptions, OutputState, open_audio_output};
 use std::collections::VecDeque;
 use std::io;
@@ -55,10 +56,13 @@ const PREVIOUS_RESTARTS_AFTER: f64 = 3.0;
 
 /// Portion du flux écrit appartenant à une piste ; positions en trames écrites depuis le
 /// dernier vidage (silences compris).
+/// Un changement de vitesse coupe la piste en deux segments (sans annonce).
 struct Segment {
     track: Arc<TrackInfo>,
     start_written: u64,
     base_frame: u64,
+    /// Trames de la piste par trame écrite.
+    speed: f64,
 }
 
 #[derive(Default)]
@@ -80,6 +84,36 @@ impl Timeline {
     fn audio_at(&self, written: u64) -> u64 {
         let silence: u64 = self.gaps.iter().map(|&(start, len)| len.min(written.saturating_sub(start))).sum();
         written - silence
+    }
+
+    /// Trame de la piste de `segment` atteinte quand `written` trames sont écrites.
+    fn frame_at(&self, segment: &Segment, written: u64) -> u64 {
+        let audio = self.audio_at(written).saturating_sub(self.audio_at(segment.start_written));
+        segment.base_frame + if segment.speed == 1.0 { audio } else { (audio as f64 * segment.speed) as u64 }
+    }
+}
+
+/// Étireur de la vitesse et ses tampons, pour une fréquence et un nombre de canaux.
+struct Stretch {
+    rate: u32,
+    channels: usize,
+    stretcher: TimeStretcher,
+    /// Morceau source entrelacé, puis son étiré (entrelacé et par canal).
+    input: Vec<f32>,
+    output: Vec<f32>,
+    planes: Vec<Vec<f32>>,
+}
+
+impl Stretch {
+    fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            rate,
+            channels,
+            stretcher: TimeStretcher::new(rate, channels),
+            input: Vec::with_capacity(GAIN_BLOCK * channels),
+            output: vec![0.0; GAIN_BLOCK * channels],
+            planes: vec![Vec::with_capacity(GAIN_BLOCK); channels],
+        }
     }
 }
 
@@ -170,6 +204,12 @@ pub(super) struct OutputThread {
     equalizer: EqualizerStage,
     /// Dernier `equalizer_active` publié.
     equalizer_heard: bool,
+    /// Vitesse de lecture (1 : normale, sans traitement).
+    speed: f32,
+    stretch: Option<Stretch>,
+    /// Vitesse appliquée à la fin du fondu de sortie en cours (bascule avec ou sans
+    /// étirement : le son saute, d'où le fondu).
+    pending_speed: Option<f32>,
 }
 
 impl OutputThread {
@@ -188,6 +228,7 @@ impl OutputThread {
     ) -> Self {
         let volume = options.volume.clamp(0.0, 1.0);
         let equalizer = EqualizerStage::new(options.equalizer.clone());
+        let speed = clamp_speed(options.speed);
         Self {
             commands,
             decode,
@@ -222,6 +263,9 @@ impl OutputThread {
             silence: None,
             equalizer,
             equalizer_heard: false,
+            speed,
+            stretch: None,
+            pending_speed: None,
         }
     }
 
@@ -298,6 +342,10 @@ impl OutputThread {
             }
             PlayerCommand::Resume => self.resume()?,
             PlayerCommand::Seek(seconds) => {
+                // Flux en direct : rien à atteindre.
+                if self.timeline.segments.front().is_some_and(|segment| segment.track.live) {
+                    return Ok(());
+                }
                 let seconds = seconds.max(0.0);
                 let target = self.timeline.segments.front().map(|segment| (segment.track.item, segment.track.spec.sample_rate)).or_else(|| self.last_start.map(|(item, _)| (item, 0)));
                 if let Some((item, rate)) = target {
@@ -319,7 +367,7 @@ impl OutputThread {
             PlayerCommand::SetVolume(volume) => {
                 let volume = volume.clamp(0.0, 1.0);
                 self.volume = volume;
-                if !self.paused && !matches!(self.quiesce, Quiesce::Fading(_)) {
+                if !self.paused && !matches!(self.quiesce, Quiesce::Fading(_)) && self.pending_speed.is_none() {
                     self.ramp_to(volume, VOLUME_RAMP_MILLIS);
                 }
                 self.publish(|status| status.volume = volume);
@@ -348,9 +396,78 @@ impl OutputThread {
                     status.equalizer_active = active;
                 });
             }
+            PlayerCommand::SetSpeed(speed) => self.set_speed(speed),
             PlayerCommand::Shutdown => {}
         }
         Ok(())
+    }
+
+    /// Nouvelle vitesse. Entre deux vitesses étirées, le son continue sans raccord ; une
+    /// bascule avec ou sans étirement se fait sous un fondu anti-pop.
+    fn set_speed(&mut self, speed: f32) {
+        let speed = clamp_speed(speed);
+        self.options.speed = speed;
+        self.publish(|status| status.speed = speed);
+        let toggles = (speed == 1.0) != (self.pending_speed.unwrap_or(self.speed) == 1.0);
+        let pcm = self.timeline.segments.back().is_some_and(|segment| segment.track.spec.format != SampleFormat::Dsd);
+        let playing = self.output.as_ref().is_some_and(|output| output.state() == OutputState::Playing) && !self.paused;
+        if self.pending_speed.is_some() || (toggles && pcm && playing && self.options.anti_pop && matches!(self.quiesce, Quiesce::None)) {
+            if self.pending_speed.replace(speed).is_none() {
+                self.ramp_to(0.0, FADE_MILLIS);
+            }
+            return;
+        }
+        self.apply_speed(speed);
+    }
+
+    /// Fin du fondu d'une bascule de vitesse : la nouvelle s'applique, le son revient.
+    fn finish_speed_fade(&mut self) {
+        if self.ramp.is_some() {
+            return;
+        }
+        let Some(speed) = self.pending_speed.take() else { return };
+        self.apply_speed(speed);
+        if !self.paused && matches!(self.quiesce, Quiesce::None) {
+            self.ramp_to(self.volume, FADE_MILLIS);
+        }
+    }
+
+    /// Nouvelle vitesse, entendue dès la prochaine écriture ; ce qui est déjà écrit garde
+    /// l'ancienne (la piste continue dans un nouveau segment).
+    fn apply_speed(&mut self, speed: f32) {
+        if speed == self.speed {
+            return;
+        }
+        self.speed = speed;
+        if speed == 1.0 {
+            // Retour à la normale : le son retenu par l'étireur est abandonné.
+            self.reset_stretch();
+        }
+        let written = self.timeline.written;
+        let Some(back) = self.timeline.segments.back() else { return };
+        let segment_speed = self.segment_speed(&back.track);
+        if back.speed == segment_speed {
+            return;
+        }
+        if written <= back.start_written {
+            if let Some(back) = self.timeline.segments.back_mut() {
+                back.speed = segment_speed;
+            }
+            return;
+        }
+        let split = Segment { track: Arc::clone(&back.track), start_written: written, base_frame: self.timeline.frame_at(back, written), speed: segment_speed };
+        self.timeline.segments.push_back(split);
+    }
+
+    /// Vitesse appliquée à une piste : jamais d'étirement en DSD.
+    fn segment_speed(&self, track: &TrackInfo) -> f64 {
+        if track.spec.format == SampleFormat::Dsd { 1.0 } else { f64::from(self.speed) }
+    }
+
+    fn reset_stretch(&mut self) {
+        if let Some(stretch) = self.stretch.as_mut() {
+            stretch.stretcher.reset();
+        }
     }
 
     fn audible_item(&self) -> Option<QueueItemId> {
@@ -393,6 +510,10 @@ impl OutputThread {
 
     fn execute(&mut self, action: Deferred) -> io::Result<()> {
         self.quiesce = Quiesce::None;
+        // Le son repart ou s'arrête : la vitesse attendue s'applique sans fondu.
+        if let Some(speed) = self.pending_speed.take() {
+            self.apply_speed(speed);
+        }
         match action {
             Deferred::Pause => {
                 self.paused = true;
@@ -416,6 +537,7 @@ impl OutputThread {
                 }
                 // Signal discontinu : la mémoire des filtres ne vaut plus.
                 self.equalizer.reset();
+                self.reset_stretch();
                 self.timeline = Timeline::new(self.timeline.ratio.max(1));
                 self.need_preroll = true;
                 self.paused = false;
@@ -498,7 +620,7 @@ impl OutputThread {
     fn heard_frame(&self) -> u64 {
         let Some(segment) = self.timeline.segments.front() else { return 0 };
         let played = self.output.as_ref().and_then(|output| output.played_frames().ok()).unwrap_or(0) * self.timeline.ratio.max(1);
-        segment.base_frame + self.timeline.audio_at(played).saturating_sub(self.timeline.audio_at(segment.start_written))
+        self.timeline.frame_at(segment, played)
     }
 
     fn recycle(&mut self, chunk: SampleChunk) {
@@ -582,6 +704,7 @@ impl OutputThread {
             }
         }
         self.write_audio()?;
+        self.finish_speed_fade();
         if matches!(self.quiesce, Quiesce::Fading(_)) && self.ramp.is_none() {
             self.finish_fade();
         }
@@ -616,7 +739,8 @@ impl OutputThread {
             return Ok(());
         }
         let dsd = matches!(chunk.data, ChunkData::Dsd(_));
-        if dsd || (self.ramp.is_none() && self.gain >= 1.0 && !equalize) {
+        let stretching = !dsd && self.speed != 1.0;
+        if dsd || (!stretching && self.ramp.is_none() && self.gain >= 1.0 && !equalize) {
             let Some(block) = chunk.block() else { return Ok(()) };
             let consumed = output.write(&block, self.offset)?;
             if consumed == 0 {
@@ -640,7 +764,9 @@ impl OutputThread {
         {
             ramp.total = ((spec.sample_rate * ramp.millis / 1000) as usize).max(1);
         }
-        let count = remaining.min(GAIN_BLOCK).min(self.ramp.map_or(usize::MAX, |ramp| ramp.total - ramp.elapsed).max(1));
+        // Étirement : le gain s'applique au son étiré, la rampe ne borne pas le morceau source.
+        let ramp_left = if stretching { usize::MAX } else { self.ramp.map_or(usize::MAX, |ramp| ramp.total - ramp.elapsed).max(1) };
+        let count = remaining.min(GAIN_BLOCK).min(ramp_left);
         let bits = if let SampleFormat::Int { bits } = spec.format { bits } else { 32 };
         let channels = usize::from(spec.channels);
         self.scratch.resize_with(channels, Vec::new);
@@ -657,6 +783,9 @@ impl OutputThread {
         }
         if equalize {
             self.equalizer.process(&mut self.scratch, count);
+        }
+        if stretching {
+            return self.write_stretched(spec, count);
         }
         if ramp.is_some() || gain != 1.0 {
             for target in &mut self.scratch {
@@ -686,6 +815,69 @@ impl OutputThread {
                 self.ramp = Some(ramp);
             }
         }
+        Ok(())
+    }
+
+    /// Écrit `count` trames source (dans `scratch`) à la vitesse demandée : le son étiré
+    /// reçoit le gain et compte dans la chronologie, le bloc avance de `count`.
+    fn write_stretched(&mut self, spec: AudioSpec, count: usize) -> io::Result<()> {
+        let channels = usize::from(spec.channels);
+        if !self.stretch.as_ref().is_some_and(|stretch| stretch.rate == spec.sample_rate && stretch.channels == channels) {
+            self.stretch = Some(Stretch::new(spec.sample_rate, channels));
+        }
+        let (Some(stretch), Some(output)) = (self.stretch.as_mut(), self.output.as_mut()) else { return Ok(()) };
+        let Stretch { stretcher, input, output: stretched, planes, .. } = stretch;
+        input.clear();
+        for frame in 0..count {
+            input.extend(self.scratch.iter().map(|plane| plane[frame]));
+        }
+        let mut taken = 0;
+        loop {
+            let produced = stretcher.process(stretched, self.speed, |buffer| {
+                let n = buffer.len().min(input.len() - taken);
+                buffer[..n].copy_from_slice(&input[taken..taken + n]);
+                taken += n;
+                n
+            }) / channels;
+            if produced > 0 {
+                let ramp = self.ramp;
+                let gain = self.gain;
+                for (channel, plane) in planes.iter_mut().enumerate() {
+                    plane.clear();
+                    plane.extend(stretched.iter().skip(channel).step_by(channels).take(produced));
+                    if ramp.is_some() || gain != 1.0 {
+                        for (index, sample) in plane.iter_mut().enumerate() {
+                            *sample *= ramp.map_or(gain, |ramp| ramp.gain(index));
+                        }
+                    }
+                }
+                let block = AudioBlock { spec: AudioSpec { format: SampleFormat::Float, ..spec }, frames: produced, planes: AudioPlanes::Float(planes) };
+                let mut done = 0;
+                while done < produced {
+                    let consumed = output.write(&block, done)?;
+                    if consumed == 0 {
+                        return Err(io::Error::other("La sortie n'a consommé aucune trame"));
+                    }
+                    done += consumed;
+                }
+                self.timeline.written += produced as u64;
+                if let Some(mut ramp) = self.ramp {
+                    ramp.elapsed += produced;
+                    if ramp.elapsed >= ramp.total {
+                        self.gain = ramp.to;
+                        self.ramp = None;
+                    } else {
+                        self.gain = ramp.gain(0);
+                        self.ramp = Some(ramp);
+                    }
+                }
+            }
+            // Tout le morceau est pris et l'étireur n'a plus de quoi remplir sa sortie.
+            if taken >= input.len() && produced * channels < stretched.len() {
+                break;
+            }
+        }
+        self.offset += count;
         Ok(())
     }
 
@@ -772,7 +964,8 @@ impl OutputThread {
         let new_track = self.timeline.segments.back().is_none_or(|segment| segment.track.id != track.id);
         if new_track {
             let gapless = reuse && !self.timeline.segments.is_empty();
-            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written: self.timeline.written, base_frame: chunk.start_frame });
+            let speed = self.segment_speed(track);
+            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written: self.timeline.written, base_frame: chunk.start_frame, speed });
             let quiet = self.quiet_item.take() == Some(track.item);
             if !gapless {
                 lock(&self.queue).current = Some(track.item);
@@ -830,7 +1023,9 @@ impl OutputThread {
         }
         self.update_timeline()?;
         while let Some(segment) = self.timeline.segments.pop_front() {
-            self.emit(PlayerEvent::TrackEnded { item: segment.track.item, path: segment.track.path.clone() });
+            if self.timeline.segments.front().is_none_or(|next| next.track.id != segment.track.id) {
+                self.emit(PlayerEvent::TrackEnded { item: segment.track.item, path: segment.track.path.clone() });
+            }
         }
         Ok(())
     }
@@ -862,9 +1057,13 @@ impl OutputThread {
         self.ramp = None;
         self.equalizer.reset();
         self.equalizer_heard = false;
+        if let Some(speed) = self.pending_speed.take() {
+            self.apply_speed(speed);
+        }
+        self.reset_stretch();
         lock(&self.queue).current = None;
         self.publish(|status| {
-            *status = PlayerStatus { last_error: status.last_error.take(), queued: status.queued, volume: status.volume, equalizer: status.equalizer.take(), ..PlayerStatus::default() };
+            *status = PlayerStatus { last_error: status.last_error.take(), queued: status.queued, volume: status.volume, equalizer: status.equalizer.take(), speed: status.speed, ..PlayerStatus::default() };
         });
     }
 
@@ -895,9 +1094,12 @@ impl OutputThread {
         let latency = output.latency_frames()?;
         let played = played_hardware * self.timeline.ratio.max(1);
         while self.timeline.segments.len() > 1 && self.timeline.segments.get(1).is_some_and(|next| played >= next.start_written) {
-            if let Some(finished) = self.timeline.segments.pop_front() {
-                self.events.publish(PlayerEvent::TrackEnded { item: finished.track.item, path: finished.track.path.clone() });
+            let Some(finished) = self.timeline.segments.pop_front() else { break };
+            // Même piste, autre vitesse : rien à annoncer.
+            if self.timeline.segments.front().is_some_and(|next| next.track.id == finished.track.id) {
+                continue;
             }
+            self.events.publish(PlayerEvent::TrackEnded { item: finished.track.item, path: finished.track.path.clone() });
             if let Some(started) = self.timeline.segments.front() {
                 lock(&self.queue).current = Some(started.track.item);
                 self.events.publish(PlayerEvent::TrackStarted { item: started.track.item, path: started.track.path.clone(), hardware: output.format().clone(), gapless: true });
@@ -905,7 +1107,7 @@ impl OutputThread {
         }
         let Some(segment) = self.timeline.segments.front() else { return Ok(()) };
         let rate = f64::from(segment.track.spec.sample_rate.max(1));
-        let frame = segment.base_frame + self.timeline.audio_at(played).saturating_sub(self.timeline.audio_at(segment.start_written));
+        let frame = self.timeline.frame_at(segment, played);
         let (position, duration) = (frame as f64 / rate, segment.track.total_frames.map(|frames| frames as f64 / rate));
         let (item, path, spec) = (segment.track.item, segment.track.path.clone(), segment.track.spec);
         let state = if self.paused { PlaybackState::Paused } else { PlaybackState::Playing };

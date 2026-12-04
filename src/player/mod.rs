@@ -15,3 +15,4 @@ pub use audio_player::{AudioPlayer, PlaybackState, PlayerEvent, PlayerStatus};
 pub use play_queue::{QueueItem, QueueItemId, QueueSnapshot, RepeatMode};
 pub use player_events::{EventSubscription, NextEvent};
 pub use player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};
+pub use track_source::SourceProvider;

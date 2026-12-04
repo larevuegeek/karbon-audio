@@ -19,8 +19,8 @@ cargo run --release --example integration -- D:\Musique --play   # joue les 3 pr
 
 | Besoin | Dépendance |
 | --- | --- |
-| Lecteur local, bibliothèque et streaming | `karbon-audio = "0.2"` (tout est actif par défaut) |
-| Serveur sans carte son (scan et streaming) | `karbon-audio = { version = "0.2", default-features = false, features = ["transcode"] }` |
+| Lecteur local, bibliothèque et streaming | `karbon-audio = "0.3"` (tout est actif par défaut) |
+| Serveur sans carte son (scan et streaming) | `karbon-audio = { version = "0.3", default-features = false, features = ["transcode"] }` |
 | Réponses JSON directes | ajouter `features = ["serde"]` |
 
 Avec `serde`, ces types se sérialisent et se désérialisent :
@@ -263,6 +263,41 @@ let points: Vec<f64> = frequencies.iter().map(|&f| curve.response_db(f, 0)).coll
 - **Bit-perfect.** Des réglages neutres (aucune bande active, tous les gains à 0) ne touchent pas au signal. Le DSD n'est jamais égalisé : DoP et DSD natif restent intacts, et `status().equalizer_active` vaut alors `false`.
 - **État.** `status().equalizer` rend les réglages en cours, `status().equalizer_active` dit s'ils agissent sur ce qu'on entend. Les réglages sont vérifiés à l'envoi (fréquences et Q positifs, gains de ±40 dB au plus) ; un réglage invalide renvoie `InvalidInput`.
 
+### Vitesse de lecture
+
+```rust
+player.set_speed(1.5)?;      // de 0,5 à 3, sans changer la hauteur
+player.set_speed(1.0)?;      // retour au signal intact
+```
+
+- **Étirement WSOLA.** Des fenêtres de son de 42 ms qui se chevauchent, recollées plus serrées ou plus espacées, chacune calée sur la précédente : pensé pour la voix (podcasts, livres audio), propre aussi sur la musique aux vitesses modérées.
+- **Où il agit.** Dans le thread de sortie, après l'égaliseur : un changement s'entend tout de suite. Passer d'une vitesse étirée à une autre est continu ; basculer avec ou sans étirement se fait sous un micro-fondu (`anti_pop`).
+- **Position.** `status().position_seconds` suit la piste : à 2×, elle avance deux fois plus vite que l'horloge. Un changement de vitesse n'émet ni `TrackEnded` ni `TrackStarted`.
+- **Bit-perfect.** À 1,0, rien n'est traité. Le DSD n'est jamais étiré. `status().speed` rend la vitesse en cours ; `PlayerOptions::speed` donne celle du départ.
+
+### Radio et fichiers en cours d'arrivée
+
+Une application qui lit des flux (webradio, morceau d'un serveur encore en téléchargement) les fournit au lecteur par un `SourceProvider` : pour un chemin donné, il rend la source à lire, ou `None` pour un fichier ordinaire.
+
+```rust
+let sources: SourceProvider = Arc::new(|path: &Path| {
+    let url = path.to_str()?.strip_prefix("radio://")?;
+    Some(open_radio(url).map(|(reader, mime)| StreamInput {
+        reader,                                         // Read + Seek, bloquant jusqu'à l'arrivée des octets
+        kind: StreamKind::Live,                         // ou Progressive { len: Some(taille) }
+        format: InputFormat::from_mime(&mime),         // None : reconnu sur les premiers octets
+    }))
+});
+let player = AudioPlayer::with_sources(PlayerOptions::default(), sources)?;
+player.play(Path::new("radio://exemple.org/flux"))?;
+```
+
+- **Formats.** MP3, AAC en trames ADTS, Ogg (Vorbis, Opus, FLAC) et FLAC ; un fichier progressif d'un autre format (MP4, WAV…) passe par le choix habituel.
+- **Lecture.** Petites lectures de 4 Kio, jamais la fin du fichier lue d'avance (tags de fin, index, durée d'un Ogg). Un flux MP3 ou ADTS pris en cours de route se cale sur la trame suivante ; il faut alors annoncer son format.
+- **Direct.** `StreamKind::Live` : pas de durée, un déplacement est ignoré. La source doit permettre de revenir sur ce qu'elle vient de rendre (lecture des en-têtes) ; un saut en avant qu'elle refuse est fait en lisant.
+- **Progressif.** `StreamKind::Progressive { len }` : la longueur annoncée tient lieu de taille du fichier, la durée et le déplacement fonctionnent comme sur un fichier.
+- Les tags ne sont pas lus sur ces sources (ReplayGain compris) : l'application les connaît par ailleurs.
+
 ## Récapitulatif des valeurs par défaut
 
 | Réglage | Défaut |
@@ -276,3 +311,4 @@ let points: Vec<f64> = frequencies.iter().map(|&f| curve.response_db(f, 0)).coll
 | `anti_pop` | activé |
 | `dop_preroll_ms` | 100 ms |
 | `equalizer` | désactivé ; préampli automatique quand on l'active |
+| `speed` | 1,0 (aucun traitement) |

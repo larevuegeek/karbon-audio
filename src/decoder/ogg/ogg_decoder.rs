@@ -82,7 +82,19 @@ pub(crate) fn open_ogg_decoder(
     source: Box<dyn ReadSeek>,
     options: DecoderOptions,
 ) -> io::Result<Box<dyn AudioDecoder>> {
-    let mut pages = OggReader::new(source)?;
+    open_ogg_pages(OggReader::new(source)?, options)
+}
+
+/// Flux Ogg (radio, fichier en téléchargement) : la dernière page n'est pas cherchée, la
+/// durée reste inconnue.
+pub(crate) fn open_ogg_stream_decoder(
+    source: Box<dyn ReadSeek>,
+    options: DecoderOptions,
+) -> io::Result<Box<dyn AudioDecoder>> {
+    open_ogg_pages(OggReader::with_stream(source, true)?, options)
+}
+
+fn open_ogg_pages(mut pages: OggReader, options: DecoderOptions) -> io::Result<Box<dyn AudioDecoder>> {
     let start = read_ogg_stream_start(&mut pages)?;
     let mut streams: Vec<&OggBosPage> = start.streams.iter().collect();
     streams.sort_by_key(|stream| stream.serial);
@@ -94,9 +106,14 @@ pub(crate) fn open_ogg_decoder(
     };
     let identification = stream.packet.clone().unwrap_or_default();
     let opus = if kind == OggCodecKind::Opus { Some(OpusHeader::parse_ogg(&identification)?) } else { None };
-    pages.set_chunk(OGG_PROBE_CHUNK);
-    let last_granule = read_ogg_last_granule(&mut pages, stream.serial, start.data_offset)?;
-    pages.set_chunk(OGG_STREAM_CHUNK);
+    let last_granule = if pages.is_stream() {
+        None
+    } else {
+        pages.set_chunk(OGG_PROBE_CHUNK);
+        let last = read_ogg_last_granule(&mut pages, stream.serial, start.data_offset)?;
+        pages.set_chunk(OGG_STREAM_CHUNK);
+        last
+    };
     let mut origin = StreamOrigin {
         serial: stream.serial,
         data_offset: start.data_offset,

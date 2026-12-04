@@ -251,7 +251,7 @@ fn queue_is_played_gapless_and_bit_exact() {
 #[test]
 fn enqueue_right_after_play_keeps_the_queue() {
     let directory = TempDir::new("enqueue-after-play");
-    let paths: Vec<PathBuf> = (0..3).map(|n| wav(&directory.0, &format!("{n}.wav"), 8_000, n as i32 + 1)).collect();
+    let paths: Vec<PathBuf> = (0..3).map(|n| wav(&directory.0, &format!("{n}.wav"), 8_000, n + 1)).collect();
     let (opener, _recorded) = mock(None, true);
     let player = AudioPlayer::with_opener(options(), opener).unwrap();
     let events = player.subscribe();
@@ -263,6 +263,30 @@ fn enqueue_right_after_play_keeps_the_queue() {
     let seen = until_finished(&events);
     let started: Vec<PathBuf> = started_paths(&seen).into_iter().map(|(path, _)| path).collect();
     assert_eq!(started, paths, "les trois pistes, dans l'ordre");
+}
+
+#[test]
+fn a_live_stream_plays_without_duration_and_ignores_seeking() {
+    use crate::decoder::{StreamInput, StreamKind};
+    let directory = TempDir::new("live");
+    let file = wav(&directory.0, "radio.wav", 60_000, 3);
+    let bytes = std::fs::read(&file).unwrap();
+    let live_path = PathBuf::from("radio://en-cours");
+    let wanted = live_path.clone();
+    let sources: SourceProvider = Arc::new(move |path: &Path| {
+        (path == wanted).then(|| Ok(StreamInput { reader: Box::new(std::io::Cursor::new(bytes.clone())), kind: StreamKind::Live, format: None }))
+    });
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_parts(options(), opener, Some(sources)).unwrap();
+    let events = player.subscribe();
+    player.play(&live_path).unwrap();
+    wait_started(&events);
+    assert_eq!(player.status().duration_seconds, None, "pas de durée en direct");
+    player.seek(0.5).unwrap();
+    let seen = until_finished(&events);
+    assert!(!seen.iter().any(|event| matches!(event, PlayerEvent::Error { .. })), "{seen:?}");
+    assert!(started_paths(&seen).is_empty(), "déplacement ignoré : pas de nouveau départ");
+    assert_eq!(recorded.lock().unwrap().samples, decoded(&file), "flux joué en entier, intact");
 }
 
 #[test]
@@ -580,10 +604,10 @@ fn next_tracks_are_preloaded_within_the_budget() {
     let directory = TempDir::new("preload");
     let path = wav(&directory.0, "a.wav", 10_000, 6);
     let size = std::fs::metadata(&path).unwrap().len();
-    assert_eq!(prepare_track(&path, TrackId::WHOLE, size).unwrap().preloaded, size, "dans le budget : en mémoire");
-    assert_eq!(prepare_track(&path, TrackId::WHOLE, size - 1).unwrap().preloaded, 0, "trop grand : lu depuis le disque");
+    assert_eq!(prepare_track(&path, TrackId::WHOLE, size, None).unwrap().preloaded, size, "dans le budget : en mémoire");
+    assert_eq!(prepare_track(&path, TrackId::WHOLE, size - 1, None).unwrap().preloaded, 0, "trop grand : lu depuis le disque");
     // Préchargé, le fichier peut disparaître du disque : la piste reste lisible en entier.
-    let prepared = prepare_track(&path, TrackId::WHOLE, size).unwrap();
+    let prepared = prepare_track(&path, TrackId::WHOLE, size, None).unwrap();
     std::fs::remove_file(&path).unwrap();
     let mut decoder = prepared.decoder;
     let mut frames = 0;
@@ -728,6 +752,97 @@ fn equalizer_leaves_dop_untouched() {
     player.play(&path).unwrap();
     until_finished(&events);
     assert!(!player.status().equalizer_active, "DSD : égaliseur contourné");
+    let recorded = recorded.lock().unwrap();
+    let music: Vec<u8> = recorded.dop.chunks(8).flat_map(|frame| [frame[2], frame[1]]).filter(|&byte| byte != 0x69).collect();
+    assert_eq!(music, vec![0x0Fu8.reverse_bits(); 4 * 4096]);
+}
+
+/// Fréquence d'un son par ses passages à zéro (montants).
+fn crossing_frequency(samples: &[f64], rate: f64) -> f64 {
+    let crossings = samples.windows(2).filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0).count();
+    crossings as f64 * rate / samples.len() as f64
+}
+
+#[test]
+fn speed_keeps_the_pitch_and_moves_the_position_faster() {
+    let directory = TempDir::new("speed");
+    let first = sine_wav(&directory.0, "a.wav", 44_100 * 2, 1_000.0);
+    let second = sine_wav(&directory.0, "b.wav", 44_100 * 2, 1_000.0);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(PlayerOptions { speed: 2.0, ..options() }, opener).unwrap();
+    let events = player.subscribe();
+    player.play_all([&first, &second], 0).unwrap();
+    // Pendant la première piste : la position avance deux fois plus vite que la carte.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut checked = 0;
+    while checked < 3 && Instant::now() < deadline {
+        let status = player.status();
+        if status.path.as_deref() == Some(first.as_path()) && status.played_hardware_frames > 4_410 && status.position_seconds < 1.5 {
+            let heard = status.played_hardware_frames as f64 / 44_100.0;
+            assert!((status.position_seconds - 2.0 * heard).abs() < 0.01, "position {} pour {heard} s entendues", status.position_seconds);
+            checked += 1;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(checked, 3, "position jamais relevée");
+    let seen = until_finished(&events);
+    assert_eq!(player.status().speed, 2.0);
+    assert_eq!(started_paths(&seen), [(first.clone(), false), (second.clone(), true)], "enchaînement sans blanc, sans annonce en trop");
+    assert_eq!(seen.iter().filter(|event| matches!(event, PlayerEvent::TrackEnded { .. })).count(), 2);
+    let recorded = recorded.lock().unwrap();
+    let frames = recorded.samples[0].len();
+    assert!(frames.abs_diff(44_100 * 2) < 4_410, "{frames} trames pour 4 s à vitesse 2");
+    let frequency = crossing_frequency(&recorded.samples[0][4_410..frames - 4_410], 44_100.0);
+    assert!((frequency - 1_000.0).abs() < 15.0, "hauteur gardée : {frequency} Hz");
+}
+
+#[test]
+fn speed_changes_are_heard_at_once_and_normal_stays_bit_exact() {
+    let directory = TempDir::new("speed-live");
+    let path = sine_wav(&directory.0, "sine.wav", 44_100 * 4, 1_000.0);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(options(), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    // Vitesse 1,5 de 0,5 s à 2,5 s de la piste (repères pris sur la position entendue).
+    let reach = |seconds: f64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.status().position_seconds < seconds {
+            assert!(Instant::now() < deadline, "position {seconds} s jamais atteinte");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    reach(0.5);
+    player.set_speed(1.5).unwrap();
+    reach(2.5);
+    player.set_speed(1.0).unwrap();
+    let seen = until_finished(&events);
+    assert!(started_paths(&seen).is_empty(), "changement de vitesse : pas de nouveau départ ({seen:?})");
+    assert_eq!(seen.iter().filter(|event| matches!(event, PlayerEvent::TrackEnded { .. })).count(), 1);
+    assert_eq!(player.status().speed, 1.0);
+
+    let recorded = recorded.lock().unwrap();
+    let samples = &recorded.samples[0];
+    // 2 s de piste jouées en 1,33 s : environ 29 000 trames de moins.
+    assert!(samples.len() < 44_100 * 4 - 20_000, "{} trames : la vitesse n'a pas été entendue", samples.len());
+    // Bascules sous fondu, raccords calés : pas de saut (pente maximale ≈ 0,071 par trame).
+    let steepest = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f64::max);
+    assert!(steepest < 0.08, "saut de {steepest}");
+    let original = decoded(&path);
+    let tail = 4_410;
+    assert_eq!(samples[samples.len() - tail..], original[0][original[0].len() - tail..], "vitesse normale : bit-perfect");
+}
+
+#[test]
+fn speed_leaves_dop_untouched() {
+    let directory = TempDir::new("speed-dop");
+    let path = dsf(&directory.0, "a.dsf", 4, 0x0F);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(PlayerOptions { speed: 2.0, ..options() }, opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    until_finished(&events);
     let recorded = recorded.lock().unwrap();
     let music: Vec<u8> = recorded.dop.chunks(8).flat_map(|frame| [frame[2], frame[1]]).filter(|&byte| byte != 0x69).collect();
     assert_eq!(music, vec![0x0Fu8.reverse_bits(); 4 * 4096]);

@@ -11,6 +11,7 @@
 //! Les tags de fin (ID3v1, APEv2, Lyrics3v2) sont ignorés : aucune trame n'y commence.
 
 use crate::decoder::ReadSeek;
+use crate::decoder::stream_input::STREAM_READ;
 use crate::decoder::mpeg_audio::{
     ChannelMode, FrameHeader, HEADER_LEN, MpegVersion, has_valid_fields, is_sync_word,
 };
@@ -59,6 +60,8 @@ pub(crate) struct MpegAudioReader {
     buffer_offset: u64,
     end_of_file: bool,
     chunk: usize,
+    /// Flux au fil de l'eau : petites lectures, fin jamais lue d'avance.
+    stream: bool,
     /// Première trame à décoder (après une éventuelle trame d'information).
     audio_offset: u64,
     /// En-tête de la première trame du flux (éventuellement la trame d'information).
@@ -79,14 +82,20 @@ fn word_at(bytes: &[u8], position: usize) -> u32 {
 }
 
 impl MpegAudioReader {
-    pub(crate) fn open(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
+    pub(crate) fn open(source: Box<dyn ReadSeek>) -> io::Result<Self> {
+        Self::open_with(source, false)
+    }
+
+    /// `stream` : flux (radio, fichier en téléchargement) ; sa longueur, si elle est
+    /// inconnue, vaut `u64::MAX` et les tags de fin ne sont pas cherchés.
+    pub(crate) fn open_with(mut source: Box<dyn ReadSeek>, stream: bool) -> io::Result<Self> {
         let file_len = source.seek(SeekFrom::End(0))?;
         source.seek(SeekFrom::Start(0))?;
         let mut header = Vec::with_capacity(16);
         (&mut source).take(16).read_to_end(&mut header)?;
         skip_id3_tag(&mut source, &mut header)?;
         let start = source.stream_position()? - header.len() as u64;
-        let data_end = trailing_tags_start(&mut source, file_len, start)?;
+        let data_end = if stream { file_len } else { trailing_tags_start(&mut source, file_len, start)? };
 
         let mut reader = Self {
             source,
@@ -96,7 +105,8 @@ impl MpegAudioReader {
             start: 0,
             buffer_offset: start,
             end_of_file: false,
-            chunk: STREAM_CHUNK,
+            chunk: if stream { STREAM_READ } else { STREAM_CHUNK },
+            stream,
             audio_offset: start,
             // Provisoire : remplacé par l'en-tête de la première trame trouvée.
             first_header: FrameHeader {
@@ -161,11 +171,16 @@ impl MpegAudioReader {
     }
 
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
-        self.chunk = chunk.max(4096);
+        self.chunk = if self.stream { STREAM_READ } else { chunk.max(4096) };
     }
 
     pub(crate) fn restore_chunk(&mut self) {
-        self.chunk = STREAM_CHUNK;
+        self.chunk = if self.stream { STREAM_READ } else { STREAM_CHUNK };
+    }
+
+    /// Longueur inconnue (flux sans taille annoncée).
+    pub(crate) fn is_unbounded(&self) -> bool {
+        self.file_len == u64::MAX
     }
 
     /// Octets complets de la trame (en-tête compris) ; valides jusqu'à la lecture suivante.

@@ -6,6 +6,7 @@ use super::flac_frame_decoder::FlacFrameDecoder;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, ReadSeek};
 use crate::source::codec::flac::FlacStreamInfo;
 use crate::decoder::invalid_data;
+use crate::decoder::stream_input::STREAM_READ;
 use crate::source::format::flac::{FlacMetadata, FlacSeekPoint, find_raw_flac_frames, read_flac_metadata};
 use super::flac_frame::parse_frame_header;
 use std::io::Read as _;
@@ -34,6 +35,8 @@ pub struct FlacDecoder {
     buffer_offset: u64,
     end_of_file: bool,
     chunk: usize,
+    /// Taille des lectures séquentielles (petite pour un flux).
+    stream_chunk: usize,
     frame: FlacFrameDecoder,
     /// Premier échantillon du prochain bloc rendu.
     position: u64,
@@ -45,6 +48,19 @@ impl FlacDecoder {
     pub fn from_source(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
         let metadata = read_flac_metadata(&mut source)?;
         Self::with_metadata(source, metadata)
+    }
+
+    /// Flux (radio, fichier en téléchargement), natif (`fLaC`) ou en trames brutes ; lu par
+    /// petites tranches.
+    pub(crate) fn from_stream(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
+        let mut decoder = match read_flac_metadata(&mut source) {
+            Ok(metadata) => Self::with_metadata(source, metadata)?,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Self::raw_frames(source, 16 * STREAM_READ)?,
+            Err(error) => return Err(error),
+        };
+        decoder.stream_chunk = STREAM_READ;
+        decoder.chunk = STREAM_READ;
+        Ok(decoder)
     }
 
     fn with_metadata(source: Box<dyn ReadSeek>, metadata: FlacMetadata) -> io::Result<Self> {
@@ -67,6 +83,7 @@ impl FlacDecoder {
             buffer_offset: audio_offset,
             end_of_file: false,
             chunk: STREAM_CHUNK,
+            stream_chunk: STREAM_CHUNK,
             position: 0,
             skip: 0,
         };
@@ -76,11 +93,16 @@ impl FlacDecoder {
 
     /// Flux de trames FLAC sans en-tête natif : paramètres tirés de la première trame valide
     /// (CRC-16 compris) trouvée dans le premier Mio.
-    pub fn from_raw_frames(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
+    pub fn from_raw_frames(source: Box<dyn ReadSeek>) -> io::Result<Self> {
+        Self::raw_frames(source, STREAM_CHUNK)
+    }
+
+    /// Paramètres cherchés dans les `window` premiers octets.
+    fn raw_frames(mut source: Box<dyn ReadSeek>, window: usize) -> io::Result<Self> {
         let file_len = source.seek(SeekFrom::End(0))?;
         source.seek(SeekFrom::Start(0))?;
         let mut head = Vec::new();
-        std::io::Read::take(&mut source, STREAM_CHUNK as u64).read_to_end(&mut head)?;
+        std::io::Read::take(&mut source, window as u64).read_to_end(&mut head)?;
         let start = find_raw_flac_frames(&head).ok_or_else(|| invalid_data("Aucune trame FLAC"))?;
         let header = parse_frame_header(&head[start..])?;
         let (Some(sample_rate), Some(bits)) = (header.sample_rate, header.bits_per_sample) else {
@@ -297,9 +319,9 @@ impl AudioDecoder for FlacDecoder {
             Some(total) => frame.min(total),
             None => frame,
         };
-        self.chunk = PROBE_CHUNK;
+        self.chunk = PROBE_CHUNK.min(self.stream_chunk);
         let located = self.locate(target);
-        self.chunk = STREAM_CHUNK;
+        self.chunk = self.stream_chunk;
         let (offset, first) = located?;
         self.reposition(offset)?;
         self.skip = target - first;

@@ -19,6 +19,8 @@ pub(super) struct TrackInfo {
     pub spec: AudioSpec,
     /// Durée en trames jouées.
     pub total_frames: Option<u64>,
+    /// Flux en direct : pas de déplacement.
+    pub live: bool,
 }
 
 /// Plans d'un bloc, dans la représentation du format joué.
