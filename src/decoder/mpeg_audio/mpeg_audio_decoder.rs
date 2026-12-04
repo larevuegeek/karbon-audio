@@ -13,6 +13,11 @@
 //! (aucun horodatage dans le flux), puis le décodage reprend quelques trames avant la cible
 //! pour reconstituer le réservoir de bits, le recouvrement de l'IMDCT et le banc polyphase :
 //! les échantillons rendus sont alors identiques à ceux d'un décodage linéaire.
+//!
+//! Déplacement rapide (`seek_near`, lecture) : loin au-delà des positions connues, saut à
+//! la position estimée (table Xing, ou proportion des octets) plutôt que tout lire. Les
+//! positions sont alors estimées jusqu'au prochain déplacement exact : ni index, ni coupe
+//! du remplissage final (mieux vaut quelques millisecondes de silence qu'une fin coupée).
 
 use super::mpeg_audio_frame_decoder::MpegFrameDecoder;
 use super::mpeg_audio_header::FrameHeader;
@@ -25,6 +30,10 @@ use std::io;
 const INDEX_STEP: u64 = 16;
 /// Trames conservées pendant la recherche d'une cible (réservoir de 511 octets au plus).
 const SCAN_WINDOW: usize = 64;
+/// Écart (en trames) au-delà des positions connues à partir duquel `seek_near` saute.
+const JUMP_FRAMES: u64 = 2_000;
+/// Trames décodées sans être rendues après un saut : réservoir, recouvrement, polyphase.
+const JUMP_PRIMING: u64 = 2;
 
 /// Trame repérée pendant une recherche : position, premier échantillon et réservoir.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +63,10 @@ pub struct MpegAudioDecoder {
     output_from: u64,
     /// Index de déplacement : (position dans le fichier, premier échantillon), croissant.
     index: Vec<(u64, u64)>,
+    /// Durée du flux entier (trames d'information exclues), pour les sauts estimés.
+    stream_samples: Option<u64>,
+    /// Positions estimées depuis le dernier saut.
+    approximate: bool,
     samples_per_frame: u64,
     finished: bool,
 }
@@ -108,9 +121,9 @@ impl MpegAudioDecoder {
                 .map(|frames| u64::from(frames) * samples_per_frame)),
         };
         let audio_bytes = reader.data_end().saturating_sub(audio_offset);
-        let estimated = total.or_else(|| {
-            (header.bitrate > 0 && !reader.is_unbounded()).then(|| (u128::from(audio_bytes) * 8 * u128::from(header.sample_rate) / u128::from(header.bitrate)) as u64)
-        });
+        let by_bitrate = (header.bitrate > 0 && !reader.is_unbounded()).then(|| (u128::from(audio_bytes) * 8 * u128::from(header.sample_rate) / u128::from(header.bitrate)) as u64);
+        let estimated = total.or(by_bitrate);
+        let stream_samples = announced.or(info.vbri_frames.map(|frames| u64::from(frames) * samples_per_frame)).or(by_bitrate);
         Ok(Self {
             frame: MpegFrameDecoder::new(&header),
             reader,
@@ -121,6 +134,8 @@ impl MpegAudioDecoder {
             stream_position: 0,
             output_from: 0,
             index: vec![(audio_offset, 0)],
+            stream_samples,
+            approximate: false,
             samples_per_frame,
             finished: false,
         })
@@ -128,6 +143,9 @@ impl MpegAudioDecoder {
 
     /// Ajoute une entrée à l'index si la trame dépasse la dernière connue d'au moins un pas.
     fn remember(&mut self, offset: u64, sample: u64) {
+        if self.approximate {
+            return;
+        }
         let last = self.index.last().map_or(0, |&(_, last)| last);
         if sample >= last + INDEX_STEP * self.samples_per_frame {
             self.index.push((offset, sample));
@@ -142,6 +160,35 @@ impl MpegAudioDecoder {
         self.stream_position += frame.header.samples() as u64;
         self.remember(frame.offset, sample);
         Ok(Some((frame, sample)))
+    }
+
+    /// Position estimée dans le fichier de l'échantillon `target` du flux.
+    fn offset_of(&self, target: u64) -> Option<u64> {
+        let (base, bytes) = self.audio_bytes()?;
+        let percent = (target as f64 / self.stream_samples? as f64 * 100.0).clamp(0.0, 100.0);
+        let fraction = match &self.reader.info().xing_toc {
+            Some(toc) => toc_fraction(toc, percent),
+            None => percent / 100.0,
+        };
+        Some(base + (fraction * bytes as f64) as u64)
+    }
+
+    /// Échantillon estimé du flux à la position `offset` du fichier.
+    fn sample_at(&self, offset: u64) -> Option<u64> {
+        let (base, bytes) = self.audio_bytes()?;
+        let fraction = (offset.saturating_sub(base) as f64 / bytes as f64).clamp(0.0, 1.0);
+        let percent = match &self.reader.info().xing_toc {
+            Some(toc) => toc_percent(toc, fraction),
+            None => fraction * 100.0,
+        };
+        Some((percent / 100.0 * self.stream_samples? as f64) as u64)
+    }
+
+    /// Début et taille des données audio (flux de longueur connue).
+    fn audio_bytes(&self) -> Option<(u64, u64)> {
+        let base = self.reader.audio_offset();
+        let bytes = self.reader.data_end().checked_sub(base).filter(|&bytes| bytes > 0 && !self.reader.is_unbounded())?;
+        Some((base, bytes))
     }
 
     /// Repère la trame contenant `target` (échantillon du flux) et celle où reprendre le
@@ -185,6 +232,26 @@ impl MpegAudioDecoder {
     }
 }
 
+/// Proportion des octets à `percent` % de la durée, d'après la table Xing.
+fn toc_fraction(toc: &[u8; 100], percent: f64) -> f64 {
+    let index = (percent.floor() as usize).min(99);
+    let low = f64::from(toc[index]);
+    let high = if index < 99 { f64::from(toc[index + 1]) } else { 256.0 };
+    (low + (high - low) * (percent - index as f64)).clamp(0.0, 256.0) / 256.0
+}
+
+/// Pourcentage de la durée à la proportion `fraction` des octets (inverse de `toc_fraction`).
+fn toc_percent(toc: &[u8; 100], fraction: f64) -> f64 {
+    let byte = fraction * 256.0;
+    // Début du palier quand plusieurs entrées valent `byte` (début de fichier silencieux…).
+    let above = toc.partition_point(|&value| f64::from(value) < byte);
+    let index = if toc.get(above).is_some_and(|&value| f64::from(value) == byte) { above } else { above.saturating_sub(1) };
+    let low = f64::from(toc[index]);
+    let high = if index < 99 { f64::from(toc[index + 1]) } else { 256.0 };
+    let within = if high > low { ((byte - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
+    (index as f64 + within).min(100.0)
+}
+
 /// Position, durée et besoins en réservoir d'une trame.
 fn frame_mark(header: &FrameHeader, data: &[u8], offset: u64, sample: u64) -> FrameMark {
     let (payload, main_data_begin) = if header.layer == 3 {
@@ -225,6 +292,8 @@ impl AudioDecoder for MpegAudioDecoder {
     }
 
     fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {
+        // Positions estimées : la fin annoncée ne peut pas être placée.
+        let end = if self.approximate { None } else { self.end };
         loop {
             if self.finished {
                 return Ok(None);
@@ -235,10 +304,8 @@ impl AudioDecoder for MpegAudioDecoder {
             };
             let duration = frame.header.samples() as u64;
             let low = self.first.max(self.output_from).max(sample);
-            let high = self
-                .end
-                .map_or(sample + duration, |end| end.min(sample + duration));
-            if let Some(end) = self.end
+            let high = end.map_or(sample + duration, |end| end.min(sample + duration));
+            if let Some(end) = end
                 && sample >= end
             {
                 self.finished = true;
@@ -273,6 +340,7 @@ impl AudioDecoder for MpegAudioDecoder {
         if let Some(end) = self.end {
             target = target.min(end);
         }
+        self.approximate = false;
         self.reader.set_chunk(PROBE_CHUNK);
         let located = self.locate(target);
         self.reader.restore_chunk();
@@ -292,6 +360,31 @@ impl AudioDecoder for MpegAudioDecoder {
                 Ok(self.stream_position.max(self.first) - self.first)
             }
         }
+    }
+
+    fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
+        let mut target = self.first.saturating_add(frame);
+        if let Some(end) = self.end {
+            target = target.min(end);
+        }
+        // Près de ce qui est connu (ou en arrière) : le déplacement exact coûte peu.
+        let known = self.index.last().map_or(0, |&(_, sample)| sample);
+        let far = target > known + JUMP_FRAMES * self.samples_per_frame;
+        let Some(offset) = far.then(|| self.offset_of(target)).flatten() else {
+            return self.seek(frame);
+        };
+        self.reader.set_chunk(PROBE_CHUNK);
+        let found = self.reader.resync(offset);
+        self.reader.restore_chunk();
+        let Some(sample) = found?.and_then(|found| self.sample_at(found)) else {
+            return self.seek(frame);
+        };
+        self.frame.reset();
+        self.approximate = true;
+        self.stream_position = sample;
+        self.output_from = sample + JUMP_PRIMING * self.samples_per_frame;
+        self.finished = false;
+        Ok(self.output_from.saturating_sub(self.first))
     }
 }
 

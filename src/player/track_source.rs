@@ -82,9 +82,35 @@ impl OutputPlan {
     }
 }
 
+/// Décodeur de la piste, enveloppé d'une conversion DSD → PCM si la sortie l'impose
+/// (gardé à part pour être rendu tel quel).
+enum SourceDecoder {
+    Plain(Box<dyn AudioDecoder>),
+    DsdPcm(Box<DsdPcmDecoder>),
+}
+
+impl SourceDecoder {
+    fn get(&mut self) -> &mut dyn AudioDecoder {
+        match self {
+            SourceDecoder::Plain(decoder) => decoder.as_mut(),
+            SourceDecoder::DsdPcm(decoder) => decoder.as_mut(),
+        }
+    }
+
+    fn into_inner(self) -> Box<dyn AudioDecoder> {
+        match self {
+            SourceDecoder::Plain(decoder) => decoder,
+            SourceDecoder::DsdPcm(decoder) => decoder.into_inner(),
+        }
+    }
+}
+
 pub(super) struct TrackSource {
     pub info: Arc<TrackInfo>,
-    decoder: Box<dyn AudioDecoder>,
+    decoder: SourceDecoder,
+    /// Tags et octets préchargés de la piste ouverte (rendus avec le décodeur).
+    tags: Tags,
+    preloaded: u64,
     /// Gain linéaire (absent : 1).
     gain: Option<f32>,
     resampler: Option<AudioResampler>,
@@ -113,16 +139,19 @@ impl TrackSource {
         quality: ResamplerQuality,
         force_float: bool,
     ) -> io::Result<Self> {
-        let mut decoder = prepared.decoder;
-        let stereo = plan.stereo && decoder.spec().channels > 2;
-        if decoder.spec().format == SampleFormat::Dsd {
+        let original = prepared.decoder;
+        let stereo = plan.stereo && original.spec().channels > 2;
+        let mut decoder = SourceDecoder::Plain(original);
+        if let SourceDecoder::Plain(inner) = &decoder
+            && inner.spec().format == SampleFormat::Dsd
+        {
             // La réduction stéréo se fait en PCM : un DSD multicanal y passe d'abord
-            let family = if decoder.spec().sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
+            let family = if inner.spec().sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
             if let Some(rate) = plan.dsd_pcm_rate.or(fixed_rate).or(stereo.then_some(family)) {
-                decoder = Box::new(DsdPcmDecoder::new(decoder, rate)?);
+                decoder = SourceDecoder::DsdPcm(Box::new(DsdPcmDecoder::new(decoder.into_inner(), rate)?));
             }
         }
-        let source = decoder.spec();
+        let source = decoder.get().spec();
         let pcm = source.format != SampleFormat::Dsd;
         let target_rate = plan.rate.or(fixed_rate).filter(|_| pcm).unwrap_or(source.sample_rate);
         let channels = usize::from(source.channels);
@@ -133,10 +162,12 @@ impl TrackSource {
         let gain = if force_float && pcm { Some(gain.unwrap_or(1.0)) } else { gain };
         let processed = gain.is_some() || resampler.is_some() || !downmix.is_empty();
         let spec = if processed { AudioSpec { sample_rate: target_rate, channels: out_channels, format: SampleFormat::Float } } else { source };
-        let total_frames = decoder.total_frames().map(|frames| frames * u64::from(target_rate) / u64::from(source.sample_rate.max(1)));
+        let total_frames = decoder.get().total_frames().map(|frames| frames * u64::from(target_rate) / u64::from(source.sample_rate.max(1)));
         Ok(Self {
             info: Arc::new(TrackInfo { id, item, path: prepared.path, spec, total_frames, live: prepared.live }),
             decoder,
+            tags: prepared.tags,
+            preloaded: prepared.preloaded,
             gain,
             resampler,
             quality,
@@ -149,10 +180,21 @@ impl TrackSource {
         })
     }
 
+    /// Octets de la piste gardés en mémoire.
+    pub(super) fn preloaded(&self) -> u64 {
+        self.preloaded
+    }
+
+    /// La piste ouverte, rendue pour une nouvelle source (déplacement, reprise) : ni
+    /// réouverture ni relecture du fichier. Le décodeur reste là où il en était.
+    pub(super) fn into_prepared(self) -> PreparedTrack {
+        PreparedTrack { path: self.info.path.clone(), decoder: self.decoder.into_inner(), tags: self.tags, preloaded: self.preloaded, live: self.info.live }
+    }
+
     /// Se place à la trame `frame` (trames jouées) ; renvoie la position atteinte.
     pub(super) fn seek(&mut self, frame: u64) -> io::Result<u64> {
         let (played, source) = (u64::from(self.info.spec.sample_rate), u64::from(self.source.sample_rate.max(1)));
-        let reached = self.decoder.seek(frame * source / played.max(1))?;
+        let reached = self.decoder.get().seek_near(frame * source / played.max(1))?;
         if let Some(resampler) = &self.resampler {
             self.resampler = Some(AudioResampler::with_quality(resampler.input_rate(), resampler.output_rate(), self.resampled.len(), self.quality));
         }
@@ -166,7 +208,7 @@ impl TrackSource {
             return Ok(false);
         }
         let processed = self.gain.is_some() || self.resampler.is_some() || !self.downmix.is_empty();
-        let Some(block) = self.decoder.next_block()? else {
+        let Some(block) = self.decoder.get().next_block()? else {
             self.finished = true;
             if let Some(resampler) = &mut self.resampler {
                 self.resampled.iter_mut().for_each(Vec::clear);

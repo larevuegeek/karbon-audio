@@ -412,6 +412,59 @@ fn seek_restarts_the_heard_track_at_the_position() {
     check_resumed_at(&recorded.samples, &decoded(&path), 44_100);
 }
 
+/// Sources servies depuis la mémoire, en lecture progressive ; note chaque ouverture.
+fn counted_sources(paths: &[&Path]) -> (SourceProvider, Arc<Mutex<Vec<PathBuf>>>) {
+    use crate::decoder::{StreamInput, StreamKind};
+    let files: Vec<(PathBuf, Vec<u8>)> = paths.iter().map(|path| (path.to_path_buf(), std::fs::read(path).unwrap())).collect();
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&opened);
+    let sources: SourceProvider = Arc::new(move |path: &Path| {
+        let (_, bytes) = files.iter().find(|(known, _)| known == path)?;
+        log.lock().unwrap().push(path.to_path_buf());
+        let len = Some(bytes.len() as u64);
+        Some(Ok(StreamInput { reader: Box::new(std::io::Cursor::new(bytes.clone())), kind: StreamKind::Progressive { len }, format: None }))
+    });
+    (sources, opened)
+}
+
+#[test]
+fn seeking_reuses_the_open_track() {
+    let directory = TempDir::new("reuse");
+    let path = wav(&directory.0, "a.wav", 44_100 * 4, 9);
+    let (sources, opened) = counted_sources(&[&path]);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_output(options(), opener, Some(sources)).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    player.seek(3.0).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    player.seek(1.0).unwrap();
+    until_finished(&events);
+    assert_eq!(opened.lock().unwrap().len(), 1, "fichier ouvert une seule fois");
+    check_resumed_at(&recorded.lock().unwrap().samples, &decoded(&path), 44_100);
+}
+
+#[test]
+fn seeking_back_after_the_next_track_was_opened_reopens_nothing() {
+    let directory = TempDir::new("reuse-back");
+    let first = wav(&directory.0, "a.wav", 44_100, 10);
+    let second = wav(&directory.0, "b.wav", 30_000, 11);
+    let (sources, opened) = counted_sources(&[&first, &second]);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_output(options(), opener, Some(sources)).unwrap();
+    let events = player.subscribe();
+    player.play_all([&first, &second], 0).unwrap();
+    wait_started(&events);
+    // Le décodage a déjà passé la première (2 s d'avance) : on y revient.
+    player.seek(0.5).unwrap();
+    until_finished(&events);
+    let opened = opened.lock().unwrap();
+    assert_eq!(opened.iter().filter(|path| **path == first).count(), 1, "{opened:?}");
+    assert_eq!(opened.iter().filter(|path| **path == second).count(), 1, "{opened:?}");
+    check_resumed_at(&recorded.lock().unwrap().samples, &concat(&[decoded(&first), decoded(&second)]), 22_050);
+}
+
 #[test]
 fn seek_sent_right_after_play_is_applied() {
     let directory = TempDir::new("early-seek");

@@ -124,6 +124,9 @@ pub(super) struct DecodeThread {
     generation: u64,
     epoch: u64,
     current: Option<Active>,
+    /// Dernière piste quittée (finie, arrêtée ou remplacée), gardée ouverte : un
+    /// déplacement ou une reprise s'y fait sans rouvrir ni relire le fichier.
+    retired: Option<Active>,
     /// Bloc en cours de remplissage.
     chunk: Option<SampleChunk>,
     /// Blocs prêts, en attente de place dans la file (dans l'ordre).
@@ -171,6 +174,7 @@ impl DecodeThread {
             generation: 0,
             epoch: 0,
             current: None,
+            retired: None,
             chunk: None,
             outbox: VecDeque::new(),
             fade: None,
@@ -312,6 +316,9 @@ impl DecodeThread {
                     Some(fade) => self.finish_fade(fade),
                     None => self.after(&active),
                 }
+                if result.is_ok() {
+                    self.retire(active);
+                }
             }
         }
     }
@@ -331,6 +338,36 @@ impl DecodeThread {
             }
             None => self.exhausted = true,
         }
+    }
+
+    /// Garde la piste quittée ouverte, si elle tient dans le budget de préchargement à
+    /// côté de la courante (un flux en direct se rouvre toujours).
+    fn retire(&mut self, active: Active) {
+        let preloaded = active.source.preloaded();
+        let fits = preloaded == 0 || preloaded + self.current_preloaded <= self.options.preload_bytes;
+        if fits && !active.source.info.live {
+            self.retired = Some(active);
+        }
+    }
+
+    /// L'entrée `item` si elle est encore ouverte (courante ou quittée), placée au début
+    /// quand `frame` vaut 0 (le lecteur s'y place sinon).
+    fn reuse(&mut self, item: QueueItemId, frame: u64) -> Option<PreparedTrack> {
+        let active = if self.current.as_ref().is_some_and(|active| active.item == item) {
+            self.current.take()
+        } else if self.retired.as_ref().is_some_and(|active| active.item == item) {
+            self.retired.take()
+        } else {
+            None
+        }?;
+        if active.source.info.live {
+            return None;
+        }
+        let mut prepared = active.source.into_prepared();
+        if frame == 0 {
+            prepared.decoder.seek(0).ok()?;
+        }
+        Some(prepared)
     }
 
     fn index_of(&self, id: QueueItemId) -> usize {
@@ -424,6 +461,13 @@ impl DecodeThread {
             return;
         };
         if self.pending.as_ref().is_some_and(|pending| pending.item == next) {
+            return;
+        }
+        // Encore ouverte (on est revenu en arrière) : reprise telle quelle, au début.
+        if self.retired.as_ref().is_some_and(|retired| retired.item == next.id)
+            && let Some(prepared) = self.reuse(next.id, 0)
+        {
+            self.repend(next, prepared);
             return;
         }
         let budget = self.options.preload_bytes.saturating_sub(self.current_preloaded);
@@ -573,12 +617,19 @@ impl DecodeThread {
             DecodeCommand::Start { generation, epoch, item, frame, plan } => {
                 self.generation = generation;
                 self.epoch = epoch;
+                let reused = self.reuse(item, frame);
+                if let Some(active) = self.current.take() {
+                    self.retire(active);
+                }
                 self.discard();
                 self.stream_rate = None;
                 let entry = lock(&self.queue).items.iter().find(|entry| entry.id == item).cloned();
                 match entry {
                     Some(entry) => {
-                        let prepared = self.take_prepared(&entry);
+                        let prepared = match reused {
+                            Some(prepared) => Ok(prepared),
+                            None => self.take_prepared(&entry),
+                        };
                         let result = prepared.and_then(|prepared| {
                             if let Some(plan) = plan {
                                 let spec = prepared.decoder.spec();
@@ -604,6 +655,10 @@ impl DecodeThread {
             DecodeCommand::QueueChanged { epoch, keep } => self.queue_changed(epoch, keep),
             DecodeCommand::Stop { generation } => {
                 self.generation = generation;
+                // Pause d'une sortie réseau, arrêt : la reprise repart de la piste ouverte.
+                if let Some(active) = self.current.take() {
+                    self.retire(active);
+                }
                 self.discard();
                 self.pending = None;
                 self.exhausted = true;

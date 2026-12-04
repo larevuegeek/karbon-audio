@@ -73,4 +73,10 @@ impl AudioDecoder for EqualizedDecoder {
         self.equalizer.reset();
         Ok(reached)
     }
+
+    fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
+        let reached = self.inner.seek_near(frame)?;
+        self.equalizer.reset();
+        Ok(reached)
+    }
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::decoder::{AudioSpec, SampleFormat};
-use crate::output::OutputOptions;
+use crate::output::{OutputDevice, OutputOptions};
 
 #[test]
 #[ignore = "dépend des cartes son de la machine"]
@@ -22,4 +22,52 @@ fn ouvre_le_dsd64_en_dop_ou_refuse_clairement() {
             }
         }
     }
+}
+
+fn devices() -> Vec<OutputDevice> {
+    [
+        ("{0.0.0.00000000}.{a}", "Haut-parleurs (Realtek(R) Audio)"),
+        ("{0.0.0.00000000}.{b}", "Haut-parleurs (Realtek(R) Audio) 2"),
+        ("{0.0.0.00000000}.{c}", "Casque (Realtek(R) Audio)"),
+        ("{0.0.0.00000000}.{d}", "Speakers (Topping D90)"),
+        ("BuiltInSpeakerDevice", "MacBook Pro Speakers"),
+    ]
+    .into_iter()
+    .map(|(id, name)| OutputDevice { id: id.into(), name: name.into(), is_default: false })
+    .collect()
+}
+
+fn found(query: &str) -> Option<String> {
+    find_output_device(&devices(), query).unwrap().map(|device| device.name)
+}
+
+#[test]
+fn finds_the_saved_device_by_id_name_number_or_part_of_its_name() {
+    assert_eq!(found("{0.0.0.00000000}.{c}").as_deref(), Some("Casque (Realtek(R) Audio)"));
+    // Nom exact d'abord : « X » n'est pas ambigu à côté de « X 2 ».
+    assert_eq!(found("Haut-parleurs (Realtek(R) Audio)").as_deref(), Some("Haut-parleurs (Realtek(R) Audio)"));
+    assert_eq!(found("haut-parleurs (realtek(r) audio) 2").as_deref(), Some("Haut-parleurs (Realtek(R) Audio) 2"));
+    assert_eq!(found("4").as_deref(), Some("Speakers (Topping D90)"));
+    assert_eq!(found("topping").as_deref(), Some("Speakers (Topping D90)"));
+    // « Nom (Fabricant) » enregistré par CPAL (macOS) : retrouvé par son nom.
+    assert_eq!(found("MacBook Pro Speakers (Apple Inc.)").as_deref(), Some("MacBook Pro Speakers"));
+}
+
+#[test]
+fn a_missing_device_is_not_an_error_and_an_ambiguous_one_is() {
+    assert_eq!(found("Speakers (FiiO K7)"), None);
+    assert_eq!(found("12"), None);
+    assert_eq!(find_output_device(&devices(), "Realtek").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(find_output_device(&[], "Casque").unwrap(), None);
+}
+
+#[test]
+#[ignore = "dépend des cartes son de la machine"]
+fn a_missing_device_falls_back_to_the_default_one() {
+    let spec = AudioSpec { sample_rate: 44_100, channels: 2, format: SampleFormat::Int { bits: 16 } };
+    let options = OutputOptions { device_id: Some("Sortie débranchée (Nulle part)".into()), ..OutputOptions::default() };
+    let output = open_audio_output(spec, &options).unwrap();
+    let note = output.format().note.clone().unwrap_or_default();
+    println!("{}", output.format());
+    assert!(note.contains("introuvable, sortie par défaut"), "{note}");
 }

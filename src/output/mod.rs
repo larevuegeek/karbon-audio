@@ -28,4 +28,4 @@ mod wasapi_ffi;
 mod wasapi_output;
 
 pub use audio_output::*;
-pub use output_factory::{list_output_devices, open_audio_output, output_backend_name, resolve_output_device};
+pub use output_factory::{find_output_device, list_output_devices, open_audio_output, output_backend_name, resolve_output_device};

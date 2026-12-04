@@ -497,3 +497,126 @@ fn list_frame_errors() {
         index += 1;
     }
 }
+
+/// Source en mémoire qui compte les octets lus.
+struct CountingSource {
+    inner: Cursor<Vec<u8>>,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Read for CountingSource {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        self.read.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for CountingSource {
+    fn seek(&mut self, position: std::io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+fn counting(bytes: Vec<u8>) -> (Box<dyn ReadSeek>, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    (Box::new(CountingSource { inner: Cursor::new(bytes), read: std::sync::Arc::clone(&read) }), read)
+}
+
+/// MPEG-1 layer III 320 kbit/s silencieuse (1 044 octets).
+fn loud_frame() -> Vec<u8> {
+    let mut frame = vec![0u8; 1044];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
+    frame
+}
+
+/// Trame Xing annonçant `frames` trames et sa table.
+fn xing_frame(frames: u32, toc: &[u8; 100]) -> Vec<u8> {
+    let mut frame = silent_frame();
+    let mut tag = b"Xing".to_vec();
+    tag.extend_from_slice(&5u32.to_be_bytes());
+    tag.extend_from_slice(&frames.to_be_bytes());
+    tag.extend_from_slice(toc);
+    frame[36..36 + tag.len()].copy_from_slice(&tag);
+    frame
+}
+
+fn remaining_frames(decoder: &mut MpegAudioDecoder) -> u64 {
+    let mut count = 0u64;
+    while let Some(block) = decoder.next_block().unwrap() {
+        count += block.frames as u64;
+    }
+    count
+}
+
+#[test]
+fn toc_mapping_round_trips() {
+    let mut toc = [0u8; 100];
+    for (index, value) in toc.iter_mut().enumerate() {
+        *value = (index * 2 + index * index / 180) as u8;
+    }
+    for percent in [0.0, 3.5, 25.0, 50.25, 99.9] {
+        let back = toc_percent(&toc, toc_fraction(&toc, percent));
+        assert!((back - percent).abs() < 0.6, "{percent} → {back}");
+    }
+}
+
+/// MPEG-1 layer III 128 kbit/s à 48 kHz : 384 octets exactement, sans remplissage.
+fn frame_48k() -> Vec<u8> {
+    let mut frame = vec![0u8; 384];
+    frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+    frame
+}
+
+#[test]
+fn a_far_seek_jumps_instead_of_reading_everything() {
+    let frames = 6_000u64;
+    let bytes: Vec<u8> = (0..frames).flat_map(|_| frame_48k()).collect();
+    let size = bytes.len() as u64;
+    let (source, read) = counting(bytes);
+    let mut decoder = MpegAudioDecoder::from_source(source, DecoderOptions::default()).unwrap();
+    let target = 5_500 * 1152 + 300;
+    read.store(0, std::sync::atomic::Ordering::Relaxed);
+    let reached = decoder.seek_near(target).unwrap();
+    assert!(read.load(std::sync::atomic::Ordering::Relaxed) < size / 10, "{} octets lus", read.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(reached.abs_diff(target) <= 3 * 1152, "{reached} au lieu de {target}");
+    assert_eq!(reached + remaining_frames(&mut decoder), frames * 1152);
+    // Retour près du début : exact, depuis l'index.
+    assert_eq!(decoder.seek_near(1152 * 10 + 7).unwrap(), 1152 * 10 + 7);
+    assert_eq!(remaining_frames(&mut decoder), frames * 1152 - (1152 * 10 + 7));
+}
+
+#[test]
+fn a_far_seek_follows_the_xing_table_of_a_variable_bitrate_file() {
+    // Première moitié à 320 kbit/s, seconde à 128 : la moitié du temps est à 71 % des octets.
+    let frames = 4_000usize;
+    let sizes: Vec<usize> = (0..frames).map(|index| if index < frames / 2 { 1044 } else { 417 }).collect();
+    let total: usize = sizes.iter().sum();
+    let mut toc = [0u8; 100];
+    for (percent, value) in toc.iter_mut().enumerate() {
+        let before: usize = sizes[..percent * frames / 100].iter().sum();
+        *value = (before * 256 / total) as u8;
+    }
+    let mut bytes = xing_frame(frames as u32, &toc);
+    for index in 0..frames {
+        bytes.extend(if index < frames / 2 { loud_frame() } else { silent_frame() });
+    }
+    let mut decoder = MpegAudioDecoder::from_source(Box::new(Cursor::new(bytes)), DecoderOptions { gapless: false }).unwrap();
+    for target in [3_000 * 1152u64, 2_100 * 1152, 3_900 * 1152] {
+        let reached = decoder.seek_near(target).unwrap();
+        assert!(reached.abs_diff(target) <= 30 * 1152, "{} trames d'écart", reached.abs_diff(target) / 1152);
+    }
+    // Position estimée : position et reste ne diffèrent du réel que de l'erreur d'estimation.
+    let reached = decoder.seek_near(3_000 * 1152).unwrap();
+    let end = reached + remaining_frames(&mut decoder);
+    assert!(end.abs_diff(frames as u64 * 1152) <= 30 * 1152, "{end}");
+}
+
+#[test]
+fn a_near_seek_stays_exact() {
+    let bytes: Vec<u8> = (0..3_000).flat_map(|_| silent_frame()).collect();
+    let mut decoder = MpegAudioDecoder::from_source(Box::new(Cursor::new(bytes)), DecoderOptions::default()).unwrap();
+    for target in [1152 * 1_500 + 11, 5, 1152 * 1_999] {
+        assert_eq!(decoder.seek_near(target).unwrap(), target);
+    }
+}

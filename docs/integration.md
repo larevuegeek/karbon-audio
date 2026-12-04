@@ -177,6 +177,10 @@ player.enqueue(&other_track)?;
 player.set_repeat(RepeatMode::All)?;
 ```
 
+**Sortie.** `OutputOptions::device_id` accepte l'identifiant donné par `list_output_devices()`, le nom exact (sans casse), le numéro dans la liste, un morceau de nom qui ne désigne qu'une sortie, ou un nom enregistré sous la forme « Nom (Fabricant) » (celle de CPAL). Une sortie introuvable (débranchée, renommée) n'arrête pas la lecture : la sortie par défaut prend le relais, et `HardwareFormat::note` le signale (« sortie « … » introuvable, sortie par défaut »). `find_output_device` fait la même recherche sur une liste, pour l'interface.
+
+**Déplacement.** `seek` se fait dans la piste déjà ouverte, sans relire le fichier, y compris dans la piste entendue quand le décodage est déjà passé à la suivante. Un MP3 se déplace à l'échantillon près autour de ce qui a déjà été lu ; loin au-delà (plus de 50 s environ), il saute à la position estimée par la table Xing ou le débit, comme le déplacement approximatif de Symphonia. La position annoncée est alors estimée : à quelques dixièmes de seconde près avec une table Xing ou un débit constant, moins précise pour un débit variable sans table.
+
 **Poignée partagée.** `AudioPlayer` est `Clone + Send + Sync` : chaque clone pilote le même lecteur. On le range dans l'état partagé du serveur (`State<AudioPlayer>`) sans `Mutex`. Les threads s'arrêtent quand le dernier clone disparaît.
 
 **File d'attente.** Chaque entrée reçoit un `QueueItemId` stable, rendu aussitôt :

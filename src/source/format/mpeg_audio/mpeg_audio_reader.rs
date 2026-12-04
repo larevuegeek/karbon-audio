@@ -206,6 +206,29 @@ impl MpegAudioReader {
         Ok(())
     }
 
+    /// Se cale sur la première trame fiable à partir de `offset`, quelconque (en-tête
+    /// semblable à celui du flux, suivi d'un autre). Rend sa position ; la prochaine trame
+    /// lue est celle-là. `None` : aucune avant la fin des données.
+    pub(crate) fn resync(&mut self, offset: u64) -> io::Result<Option<u64>> {
+        self.reposition(offset)?;
+        loop {
+            let Some(frame) = self.read_raw_frame()? else {
+                return Ok(None);
+            };
+            self.start = self.index_of(frame.offset);
+            let length = frame.header.frame_len;
+            let mut reliable = frame.header.is_similar(&self.first_header);
+            if reliable && self.ensure(self.start, length + HEADER_LEN)? {
+                let word = word_at(&self.buffer, self.start + length);
+                reliable = is_sync_word(word) && FrameHeader::parse_with(word, self.free_slots).is_some_and(|next| next.is_similar(&frame.header));
+            }
+            if reliable {
+                return Ok(Some(frame.offset));
+            }
+            self.start += 1;
+        }
+    }
+
     /// Position dans le fichier du prochain octet à examiner.
     pub(crate) fn position(&self) -> u64 {
         self.buffer_offset + self.start as u64

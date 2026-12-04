@@ -175,7 +175,7 @@ pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, clie
 
     if options.start_seconds > 0.0 {
         let frame = (options.start_seconds * f64::from(spec.sample_rate)) as u64;
-        let start = decoder.seek(frame)?;
+        let start = decoder.seek_near(frame)?;
         decoder = Box::new(StartedAt { inner: decoder, start });
     }
     let target = match options.format {
@@ -302,5 +302,9 @@ impl AudioDecoder for StartedAt {
 
     fn seek(&mut self, frame: u64) -> io::Result<u64> {
         Ok(self.inner.seek(frame + self.start)?.saturating_sub(self.start))
+    }
+
+    fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
+        Ok(self.inner.seek_near(frame + self.start)?.saturating_sub(self.start))
     }
 }

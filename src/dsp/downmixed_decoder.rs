@@ -81,4 +81,8 @@ impl AudioDecoder for DownmixedDecoder {
     fn seek(&mut self, frame: u64) -> io::Result<u64> {
         self.inner.seek(frame)
     }
+
+    fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
+        self.inner.seek_near(frame)
+    }
 }

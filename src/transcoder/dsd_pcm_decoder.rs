@@ -19,6 +19,11 @@ pub struct DsdPcmDecoder {
 }
 
 impl DsdPcmDecoder {
+    /// Le décodeur DSD d'origine (sa position est celle atteinte).
+    pub fn into_inner(self) -> Box<dyn AudioDecoder> {
+        self.inner
+    }
+
     /// `sample_rate` : fréquence PCM rendue (176 400 Hz conseillé pour du DSD64).
     pub fn new(inner: Box<dyn AudioDecoder>, sample_rate: u32) -> io::Result<Self> {
         let source = inner.spec();

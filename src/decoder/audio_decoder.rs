@@ -99,6 +99,13 @@ pub trait AudioDecoder: Send {
     /// Positionne le flux pour que le prochain bloc commence exactement à `frame`
     /// (borné à la fin du flux). Renvoie la position effective.
     fn seek(&mut self, frame: u64) -> io::Result<u64>;
+
+    /// Déplacement rapide, pour la lecture : peut s'arrêter près de `frame` sans lire tout
+    /// ce qui précède. La position rendue est alors estimée (MP3 sans horodatage : saut
+    /// d'après la table Xing ou le débit). Par défaut, `seek`.
+    fn seek_near(&mut self, frame: u64) -> io::Result<u64> {
+        self.seek(frame)
+    }
 }
 
 /// Décodeur d'un codec seul, alimenté en paquets par le lecteur de conteneur (Ogg, MPEG-4…).
