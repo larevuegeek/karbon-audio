@@ -5,6 +5,7 @@
 use crate::dsp::EqualizerSettings;
 use crate::output::OutputOptions;
 use crate::resampler::ResamplerQuality;
+use std::time::Duration;
 
 /// Application du ReplayGain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +87,11 @@ pub struct PlayerOptions {
     pub equalizer: Option<EqualizerSettings>,
     /// Vitesse de lecture initiale, de 0,5 à 3 (1 : normale), sans changer la hauteur.
     pub speed: f32,
+    /// Pause prolongée : au-delà de ce délai, la sortie est rendue au système (les autres
+    /// applications retrouvent la carte, le DAC peut se mettre en veille). La position est
+    /// gardée ; la reprise rouvre la sortie et repart de là. `None` : sortie gardée ouverte
+    /// pendant toute la pause, reprise instantanée.
+    pub release_after_pause: Option<Duration>,
 }
 
 impl Default for PlayerOptions {
@@ -103,6 +109,7 @@ impl Default for PlayerOptions {
             dop_preroll_ms: 100,
             equalizer: None,
             speed: 1.0,
+            release_after_pause: None,
         }
     }
 }

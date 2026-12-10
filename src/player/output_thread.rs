@@ -31,7 +31,7 @@ use crate::tags::Tags;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -220,8 +220,11 @@ pub(super) struct OutputThread {
     /// Vitesse appliquée à la fin du fondu de sortie en cours (bascule avec ou sans
     /// étirement : le son saute, d'où le fondu).
     pending_speed: Option<f32>,
-    /// Pause d'une sortie à tampon profond : (entrée, trame entendue, fréquence) d'où repartir.
+    /// Pause d'une sortie à tampon profond, ou pause prolongée qui a rendu la sortie :
+    /// (entrée, trame entendue, fréquence) d'où repartir.
     resume_at: Option<(QueueItemId, u64, u32)>,
+    /// Début de la pause en cours (option `release_after_pause`).
+    paused_since: Option<Instant>,
     /// Instants des dernières reprises après une sortie perdue.
     recoveries: Vec<Instant>,
 }
@@ -281,6 +284,7 @@ impl OutputThread {
             stretch: None,
             pending_speed: None,
             resume_at: None,
+            paused_since: None,
             recoveries: Vec::new(),
         }
     }
@@ -302,7 +306,18 @@ impl OutputThread {
         loop {
             let waiting = !self.active || (self.hard_paused && matches!(self.quiesce, Quiesce::None));
             let command = if waiting {
-                Some(self.commands.recv().unwrap_or(PlayerCommand::Shutdown))
+                match self.release_deadline() {
+                    // Pause prolongée : on attend l'ordre suivant jusqu'à l'échéance au plus.
+                    Some(deadline) => match self.commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(command) => Some(command),
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.release_paused_output();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => Some(PlayerCommand::Shutdown),
+                    },
+                    None => Some(self.commands.recv().unwrap_or(PlayerCommand::Shutdown)),
+                }
             } else {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
@@ -544,6 +559,7 @@ impl OutputThread {
         if let Some(speed) = self.pending_speed.take() {
             self.apply_speed(speed);
         }
+        self.paused_since = (action == Deferred::Pause).then(Instant::now);
         match action {
             Deferred::Pause if self.is_deep() => self.deep_pause()?,
             Deferred::Pause => {
@@ -691,6 +707,45 @@ impl OutputThread {
         Ok(())
     }
 
+    /// Échéance de la pause prolongée : la sortie est encore ouverte, en pause, sans
+    /// fondu ni vidage en cours, et l'option est active.
+    fn release_deadline(&self) -> Option<Instant> {
+        let after = self.options.release_after_pause?;
+        let since = self.paused_since?;
+        let holding = self.active && self.paused && self.output.is_some() && matches!(self.quiesce, Quiesce::None);
+        holding.then(|| since + after)
+    }
+
+    /// Pause prolongée : la sortie est rendue au système. La position entendue est
+    /// retenue comme pour une pause sur tampon profond ; la reprise relance la lecture de
+    /// là et rouvre la sortie au premier bloc. Un flux en direct repart du direct.
+    fn release_paused_output(&mut self) {
+        let heard = self.resume_at.or_else(|| match self.timeline.segments.front() {
+            Some(segment) if segment.track.live => Some((segment.track.item, 0, 0)),
+            Some(segment) => Some((segment.track.item, self.heard_frame(), segment.track.spec.sample_rate)),
+            None => self.last_start.map(|(item, frame)| (item, frame, 0)),
+        });
+        let generation = self.next_generation();
+        self.send(DecodeCommand::Stop { generation });
+        self.equalizer.reset();
+        self.reset_stretch();
+        self.timeline = Timeline::new(self.timeline.ratio.max(1));
+        self.release_output();
+        self.resume_at = heard;
+        // « Suivante » et « Précédente » partent de la piste en pause, pas d'une plus ancienne.
+        if let Some((item, frame, _)) = heard {
+            self.last_start = Some((item, frame));
+        }
+        self.hard_paused = true;
+        self.paused_since = None;
+        let position = heard.filter(|(_, _, rate)| *rate > 0).map(|(_, frame, rate)| frame as f64 / f64::from(rate));
+        self.publish(|status| {
+            if let Some(position) = position {
+                status.position_seconds = position;
+            }
+        });
+    }
+
     fn is_deep(&self) -> bool {
         self.output.as_ref().is_some_and(|output| output.deep_buffer())
     }
@@ -720,6 +775,10 @@ impl OutputThread {
             return self.write_silence();
         }
         if self.paused {
+            if self.release_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+                self.release_paused_output();
+                return Ok(());
+            }
             return if self.hard_paused { Ok(()) } else { self.write_silence() };
         }
         if self.chunk.is_none() {

@@ -264,6 +264,8 @@ let player = AudioPlayer::with_options(PlayerOptions {
 
 **PCM.** Pause, déplacement et arrêt se font par un micro-fondu de 5 ms (sortie, puis entrée à la reprise) ; un changement de volume suit une rampe de 10 ms. `anti_pop: false` désactive ces protections.
 
+**Pause prolongée.** Par défaut, la sortie reste ouverte pendant toute la pause : la reprise est instantanée, mais la carte n'est pas rendue (en exclusif, aucune autre application ne peut s'en servir ; le DAC ne se met pas en veille). Avec `release_after_pause: Some(Duration::from_secs(15))`, une pause plus longue que ce délai rend la sortie. La position entendue est gardée, comme un déplacement pendant la pause ; la reprise rouvre la sortie (quelques centaines de millisecondes, jusqu'à 1,6 s sur certains DAC USB) et repart de là, avec le fondu d'entrée. Un flux en direct repart du direct.
+
 **Fondu enchaîné.** Il est désactivé par défaut. Avec `crossfade: Some(CrossfadeSettings { duration_ms: 5000, skip_same_album: true })`, les deux pistes sont mélangées à puissance constante (cos/sin) pendant `duration_ms`.
 
 - Le fondu n'est jamais appliqué entre deux pistes du même album, pour garder les enchaînements voulus (live, opéra, album concept). `skip_same_album: false` l'applique partout.
@@ -390,3 +392,4 @@ target.close();   // changement de sortie : fin de session tout de suite
 | `dop_preroll_ms` | 100 ms |
 | `equalizer` | désactivé ; préampli automatique quand on l'active |
 | `speed` | 1,0 (aucun traitement) |
+| `release_after_pause` | désactivé (sortie gardée pendant la pause) |

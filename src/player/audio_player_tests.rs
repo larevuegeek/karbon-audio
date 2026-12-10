@@ -15,6 +15,7 @@ struct Recorded {
     /// Octets DoP produits par le vrai convertisseur (sorties DoP).
     dop: Vec<u8>,
     flushes: usize,
+    closes: usize,
 }
 
 /// Fausse carte : joue 20 fois plus vite que le temps réel, refuse les fréquences hors de
@@ -104,6 +105,7 @@ impl AudioOutput for MockOutput {
     }
     fn close(&mut self) -> io::Result<()> {
         self.state = OutputState::Closed;
+        self.recorded.lock().unwrap().closes += 1;
         Ok(())
     }
 }
@@ -692,6 +694,128 @@ fn deep_buffer_pause_then_resume_keeps_the_heard_position() {
     player.resume().unwrap();
     until_finished(&events);
     check_resumed_at(&recorded.lock().unwrap().samples, &decoded(&path), heard);
+}
+
+fn paused(player: &AudioPlayer) {
+    let started = Instant::now();
+    while player.status().state != PlaybackState::Paused {
+        assert!(started.elapsed() < Duration::from_secs(2), "pause jamais prise");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Attend que la pause prolongée ait rendu la sortie.
+fn released(recorded: &Arc<Mutex<Recorded>>) {
+    let started = Instant::now();
+    while recorded.lock().unwrap().closes == 0 {
+        assert!(started.elapsed() < Duration::from_secs(2), "sortie jamais rendue");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn releasing(after: Duration) -> PlayerOptions {
+    PlayerOptions { release_after_pause: Some(after), ..options() }
+}
+
+#[test]
+fn a_long_pause_releases_the_output_and_resumes_where_it_was_heard() {
+    let directory = TempDir::new("long-pause");
+    let path = wav(&directory.0, "a.wav", 88_200, 21);
+    let reference = decoded(&path);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(releasing(Duration::from_millis(30)), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    std::thread::sleep(Duration::from_millis(30));
+    player.pause().unwrap();
+    paused(&player);
+    released(&recorded);
+    assert_eq!(player.status().state, PlaybackState::Paused, "toujours en pause, sortie rendue");
+    assert_eq!(recorded.lock().unwrap().opened.len(), 1);
+    player.resume().unwrap();
+    let seen = until_finished(&events);
+    assert!(started_paths(&seen).is_empty(), "reprise sans nouvelle annonce : {seen:?}");
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.opened.len(), 2, "sortie rouverte à la reprise");
+    // Chaque échantillon une fois, dans l'ordre ; seuls ceux des deux fondus sont atténués.
+    let audio: Vec<f64> = recorded.samples[0].iter().copied().filter(|&value| value != 0.0).collect();
+    let fade = 44_100 * 5 / 1000;
+    assert!(audio.len().abs_diff(reference[0].len()) <= 2, "{} au lieu de {}", audio.len(), reference[0].len());
+    let changed = audio.iter().zip(&reference[0]).filter(|(value, sample)| value != sample).count();
+    assert!(changed <= 2 * fade + 2, "{changed} échantillons modifiés");
+}
+
+#[test]
+fn a_short_pause_keeps_the_output_open() {
+    let directory = TempDir::new("short-pause");
+    let path = wav(&directory.0, "a.wav", 88_200, 22);
+    for options in [releasing(Duration::from_secs(10)), options()] {
+        let (opener, recorded) = mock(None, true);
+        let player = AudioPlayer::with_opener(options, opener).unwrap();
+        let events = player.subscribe();
+        player.play(&path).unwrap();
+        wait_started(&events);
+        player.pause().unwrap();
+        paused(&player);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(recorded.lock().unwrap().closes, 0, "sortie gardée pendant la pause");
+        player.resume().unwrap();
+        until_finished(&events);
+        assert_eq!(recorded.lock().unwrap().opened.len(), 1, "aucune réouverture");
+    }
+}
+
+#[test]
+fn a_seek_during_a_long_pause_resumes_from_there() {
+    let directory = TempDir::new("long-pause-seek");
+    let path = wav(&directory.0, "a.wav", 88_200, 23);
+    let reference = decoded(&path);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(releasing(Duration::from_millis(30)), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    std::thread::sleep(Duration::from_millis(20));
+    player.pause().unwrap();
+    paused(&player);
+    released(&recorded);
+    player.seek(1.25).unwrap();
+    let started = Instant::now();
+    while player.status().position_seconds != 1.25 {
+        assert!(started.elapsed() < Duration::from_secs(2), "déplacement en pause ignoré");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(player.status().state, PlaybackState::Paused);
+    assert_eq!(recorded.lock().unwrap().opened.len(), 1, "le déplacement ne rouvre rien");
+    player.resume().unwrap();
+    until_finished(&events);
+    let recorded = recorded.lock().unwrap();
+    let tail = reference[0].len() - 55_125;
+    let heard: Vec<Vec<f64>> = recorded.samples.iter().map(|plane| plane[plane.len() - tail..].to_vec()).collect();
+    check_resumed_at(&heard, &reference, 55_125);
+}
+
+#[test]
+fn stopping_during_a_long_pause_reopens_nothing() {
+    let directory = TempDir::new("long-pause-stop");
+    let path = wav(&directory.0, "a.wav", 88_200, 24);
+    let (opener, recorded) = mock(None, true);
+    let player = AudioPlayer::with_opener(releasing(Duration::from_millis(30)), opener).unwrap();
+    let events = player.subscribe();
+    player.play(&path).unwrap();
+    wait_started(&events);
+    player.pause().unwrap();
+    paused(&player);
+    released(&recorded);
+    player.stop().unwrap();
+    let started = Instant::now();
+    while player.status().state != PlaybackState::Idle {
+        assert!(started.elapsed() < Duration::from_secs(2), "arrêt ignoré");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(recorded.lock().unwrap().opened.len(), 1, "rien de rouvert après l'arrêt");
 }
 
 #[test]
