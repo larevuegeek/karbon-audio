@@ -16,7 +16,7 @@
 use super::file_rewrite::{copy_range, patch_in_place, patch_with_tail, read_range, rewrite_atomically};
 use super::{WriteOptions, WriteOutcome};
 use crate::tags::ape::{APE_FOOTER_LEN, ApeFooter, apev2_tag};
-use crate::tags::id3::{ID3V1_LEN, Id3v2Header, id3v1_tag, id3v2_frames, id3v2_tag};
+use crate::tags::id3::{ID3V1_HEAD, ID3V1_LEN, Id3v2Header, id3v1_tag, id3v2_frames, id3v2_tag, is_id3v1};
 use crate::tags::tag_model::Tags;
 use std::fs::File;
 use std::io::{self, Write};
@@ -51,7 +51,7 @@ fn read_layout(file: &mut File) -> io::Result<EdgeLayout> {
     }
     let audio_start = position;
     let mut end = len;
-    let id3v1 = end >= audio_start + ID3V1_LEN as u64 && read_range(file, end - ID3V1_LEN as u64, 3)? == b"TAG";
+    let id3v1 = end >= audio_start + ID3V1_LEN as u64 && is_id3v1(&read_range(file, end - ID3V1_LEN as u64, ID3V1_HEAD as u64)?);
     if id3v1 {
         end -= ID3V1_LEN as u64;
     }

@@ -125,6 +125,54 @@ fn apev2_before_id3v1_at_the_end() {
     assert_eq!(tags.track_total(), Some(10));
 }
 
+#[test]
+fn a_day_first_date_gives_its_year() {
+    for (date, year) in [("2019-08-23", 2019), ("23/08/2019", 2019), ("2019", 2019), ("2019-08", 2019)] {
+        let mut tags = Tags::default();
+        tags.set(TagKey::Date, date);
+        assert_eq!(tags.year(), Some(year), "{date}");
+    }
+}
+
+#[test]
+fn empty_id3v1_gives_no_genre() {
+    let mut file = id3v2_tag(&[id3v2_text_frame(b"TIT2", "Titre"), id3v2_text_frame(b"TALB", "")]);
+    file.extend_from_slice(&[0x55; 2000]);
+    let without_tail = file.len();
+    file.extend(b"TAG".iter().copied().chain(std::iter::repeat_n(0, 125)));
+    let tags = read_tags_from(Cursor::new(&file)).unwrap();
+    assert_eq!(tags.title(), Some("Titre"));
+    assert_eq!(tags.get(&TagKey::Genre), None);
+
+    // Un genre 0 accompagné d'un autre champ est un vrai choix ; un album vide est complété.
+    file.truncate(without_tail);
+    let mut tail = id3v1_tag("", "Album", 0);
+    tail[127] = 0;
+    file.extend(tail);
+    let tags = read_tags_from(Cursor::new(file)).unwrap();
+    assert_eq!(tags.album(), Some("Album"));
+    assert_eq!(tags.get(&TagKey::Genre), Some("Blues"));
+}
+
+#[test]
+fn apev2_header_is_not_an_id3v1() {
+    let items = apev2_tag(&[("MP3GAIN_MINMAX", "100,200"), ("REPLAYGAIN_TRACK_GAIN", "-3.2 dB")]);
+    let mut header = items[items.len() - 32..].to_vec();
+    header[20..24].copy_from_slice(&0xA000_0000u32.to_le_bytes());
+    let mut ape = [header, items].concat();
+    let flags = ape.len() - 12;
+    ape[flags..flags + 4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    assert_eq!(ape.len(), 131, "« TAG » tombe à 128 octets de la fin");
+    let mut file = id3v2_tag(&[id3v2_text_frame(b"TIT2", "Titre")]);
+    file.extend_from_slice(&[0x55; 2000]);
+    file.extend(ape);
+    let tags = read_tags_from(Cursor::new(file)).unwrap();
+    assert_eq!(tags.title(), Some("Titre"));
+    assert_eq!(tags.get(&TagKey::Comment), None);
+    assert_eq!(tags.get(&TagKey::Genre), None);
+    assert_eq!(tags.get(&TagKey::ReplayGainTrackGain), Some("-3.2 dB"));
+}
+
 fn flac_file() -> (Vec<u8>, u64) {
     let mut file = b"fLaC".to_vec();
     let mut streaminfo = vec![0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0, 0, 0];

@@ -6,6 +6,14 @@ use super::super::tag_model::{TagKey, Tags};
 
 pub(crate) const ID3V1_LEN: usize = 128;
 
+/// Octets de tête qui suffisent à reconnaître un tag.
+pub(crate) const ID3V1_HEAD: usize = 9;
+
+/// Signature `TAG`, sauf au milieu d'un en-tête `APETAGEX` (bloc APE de 131 octets).
+pub(crate) fn is_id3v1(head: &[u8]) -> bool {
+    head.starts_with(b"TAG") && !head.starts_with(b"TAGEX\xD0\x07\0\0") && !head.starts_with(b"TAGEX\xE8\x03\0\0")
+}
+
 /// Champ texte : ISO-8859-1, complété par des octets nuls ou des espaces.
 fn field(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
@@ -15,7 +23,7 @@ fn field(bytes: &[u8]) -> String {
 
 /// Lit les 128 octets d'un tag `TAG` ; `None` sans signature.
 pub fn parse_id3v1(bytes: &[u8]) -> Option<Tags> {
-    if bytes.len() < ID3V1_LEN || &bytes[..3] != b"TAG" {
+    if bytes.len() < ID3V1_LEN || !is_id3v1(bytes) {
         return None;
     }
     let mut tags = Tags::default();
@@ -35,8 +43,10 @@ pub fn parse_id3v1(bytes: &[u8]) -> Option<Tags> {
     } else {
         add(TagKey::Comment, field(&bytes[97..127]));
     }
-    if let Some(genre) = ID3V1_GENRES.get(usize::from(bytes[127])) {
-        add(TagKey::Genre, (*genre).to_string());
+    // Bloc entièrement nul : le genre 0 (« Blues ») n'a pas été choisi.
+    let chosen = bytes[127] != 0 || !tags.is_empty();
+    if let Some(genre) = ID3V1_GENRES.get(usize::from(bytes[127])).filter(|_| chosen) {
+        tags.add(TagKey::Genre, (*genre).to_string());
     }
     Some(tags)
 }

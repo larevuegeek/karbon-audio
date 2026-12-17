@@ -16,6 +16,7 @@ use crate::decoder::mpeg_audio::{
     ChannelMode, FrameHeader, HEADER_LEN, MpegVersion, has_valid_fields, is_sync_word,
 };
 use crate::tags::id3_detector::skip_id3_tag;
+use crate::tags::{ID3V1_HEAD, is_id3v1};
 use std::io::{self, Read, SeekFrom};
 
 /// Lecture séquentielle par tranches d'1 Mio : peu d'appels, adapté aux NAS et partages réseau.
@@ -484,7 +485,7 @@ fn trailing_tags_start(
     for _ in 0..4 {
         let before = end;
         // ID3v1 : 128 octets commençant par « TAG ».
-        if end >= audio_start + 128 && read_at(source, end - 128, 3)? == b"TAG" {
+        if end >= audio_start + 128 && is_id3v1(&read_at(source, end - 128, ID3V1_HEAD)?) {
             end -= 128;
         }
         // APEv2 : pied de 32 octets « APETAGEX », taille (pied compris), drapeaux.

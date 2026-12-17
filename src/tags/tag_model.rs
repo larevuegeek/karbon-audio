@@ -369,7 +369,9 @@ impl Tags {
     /// Année (4 premiers chiffres de la date).
     pub fn year(&self) -> Option<i32> {
         let date = self.get(&TagKey::Date)?.trim();
-        date.get(..4).and_then(|year| year.parse().ok())
+        // « 23/08/2019 » : l'année est à la fin.
+        let last = date.rsplit(['/', '.', '-']).next().filter(|part| part.len() == 4 && date.len() == 10);
+        last.or_else(|| date.get(..4)).and_then(|year| year.parse().ok())
     }
 
     pub fn front_cover(&self) -> Option<&Picture> {
