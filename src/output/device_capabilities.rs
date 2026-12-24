@@ -23,6 +23,8 @@ pub struct DeviceCapabilities {
     pub mix_rate: Option<u32>,
     pub mix_bits: Option<u8>,
     pub mix_channels: Option<u16>,
+    /// Tampon accepté par le pilote, en trames (plus petit, plus grand) ; macOS seulement.
+    pub buffer_frames: Option<(u32, u32)>,
 }
 
 /// Fréquences sondées : celles de la musique, pas de la téléphonie.

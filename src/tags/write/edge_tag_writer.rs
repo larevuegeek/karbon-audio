@@ -8,6 +8,9 @@
 //! APE. Les autres sont mis à jour s'ils existent, jamais créés. Plusieurs ID3v2 successifs
 //! sont fondus en un seul. Lyrics3v2 est recopié tel quel.
 //!
+//! APEv2 d'un MP3 : chaque bloc garde ses champs (voir `split_for_ape`) ; abîmé, il est
+//! recopié tel quel. Abîmé dans la famille APE, l'écriture est refusée.
+//!
 //! Sur place : le nouvel ID3v2 tient dans l'espace des anciens (remplissage compris). Les
 //! tags de fin (APEv2, Lyrics3v2, ID3v1) sont alors réécrits à leur place, le fichier
 //! s'allongeant ou raccourcissant si leur taille change : l'audio, avant eux, n'est jamais
@@ -15,9 +18,10 @@
 
 use super::file_rewrite::{copy_range, patch_in_place, patch_with_tail, read_range, rewrite_atomically};
 use super::{WriteOptions, WriteOutcome};
-use crate::tags::ape::{APE_FOOTER_LEN, ApeFooter, apev2_tag};
+use crate::tags::ape::{APE_FOOTER_LEN, ApeFooter, apev2_tag, field_values, parse_ape_items, secondary_apev2_tag};
 use crate::tags::id3::{ID3V1_HEAD, ID3V1_LEN, Id3v2Header, id3v1_tag, id3v2_frames, id3v2_tag, is_id3v1};
-use crate::tags::tag_model::Tags;
+use crate::tags::tag_model::{PictureData, Tags};
+use crate::tags::{CachedSource, EdgeBlocks, load_picture, read_edge_blocks};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -80,12 +84,23 @@ fn read_layout(file: &mut File) -> io::Result<EdgeLayout> {
 /// `ape_first` : APEv2 est le tag principal (famille APE).
 pub(crate) fn write_edge_tags(path: &Path, tags: &Tags, options: &WriteOptions, ape_first: bool) -> io::Result<WriteOutcome> {
     let layout = read_layout(&mut File::open(path)?)?;
-    let version = options.id3v2_version;
-    let frames = (!ape_first || !layout.leading.is_empty()).then(|| id3v2_frames(tags, &layout.leading, version));
+    let version = options.id3v2_version.resolve(layout.leading.first().map(Vec::as_slice));
     let mut tail = Vec::new();
-    if ape_first || layout.ape.is_some() {
-        tail.extend(apev2_tag(tags, layout.ape.as_deref()));
+    let mut id3v2_tags = None;
+    match &layout.ape {
+        Some(old) if !ape_first => {
+            let (primary, ape) = split_for_ape(path, tags, old)?;
+            id3v2_tags = Some(primary);
+            tail.extend(ape);
+        }
+        Some(old) if parse_ape_items(old).is_none() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Tag APE abîmé : laissé tel quel, tags non écrits"));
+        }
+        _ if ape_first => tail.extend(apev2_tag(tags, layout.ape.as_deref())),
+        _ => {}
     }
+    let id3v2_tags = id3v2_tags.as_ref().unwrap_or(tags);
+    let frames = (!ape_first || !layout.leading.is_empty()).then(|| id3v2_frames(id3v2_tags, &layout.leading, version));
     if let Some(lyrics) = &layout.lyrics {
         tail.extend_from_slice(lyrics);
     }
@@ -119,4 +134,49 @@ pub(crate) fn write_edge_tags(path: &Path, tags: &Tags, options: &WriteOptions, 
         output.write_all(&tail)
     })?;
     Ok(WriteOutcome::Rewritten)
+}
+
+/// MP3 avec un APEv2 : chaque bloc garde ses champs. Renvoie les tags de l'ID3v2 (sans
+/// les champs propres à l'APE restés inchangés) et le nouveau bloc APE.
+fn split_for_ape(path: &Path, tags: &Tags, old_ape: &[u8]) -> io::Result<(Tags, Vec<u8>)> {
+    let mut source = CachedSource::new(File::open(path)?)?;
+    let EdgeBlocks { id3v2, ape, id3v1 } = read_edge_blocks(&mut source)?;
+    let (id3v2, ape) = (id3v2.unwrap_or_default(), ape.unwrap_or_default());
+    // Tags lus, fusionnés comme à la lecture.
+    let mut before = id3v2.clone();
+    before.merge_missing(ape.clone());
+    if let Some(id3v1) = id3v1 {
+        before.merge_missing(id3v1);
+    }
+    before.remove_popm();
+    let pictures_changed = !same_pictures(&mut source, &before, tags)?;
+    let mut primary = tags.clone();
+    for item in ape.items() {
+        let key = &item.key;
+        if field_values(&id3v2, key).is_empty() && field_values(tags, key) == field_values(&before, key) {
+            primary.remove(key);
+        }
+    }
+    if id3v2.pictures.is_empty() && !pictures_changed {
+        primary.pictures.clear();
+    }
+    let ape = secondary_apev2_tag(old_ape, tags, &before, pictures_changed);
+    Ok((primary, ape))
+}
+
+/// Mêmes images, dans le même ordre ; `after` a ses images chargées.
+fn same_pictures(source: &mut CachedSource<File>, before: &Tags, after: &Tags) -> io::Result<bool> {
+    if before.pictures.len() != after.pictures.len() {
+        return Ok(false);
+    }
+    for (old, new) in before.pictures.iter().zip(&after.pictures) {
+        if (old.kind, &old.description) != (new.kind, &new.description) {
+            return Ok(false);
+        }
+        let PictureData::Loaded(new_data) = &new.data else { return Ok(false) };
+        if load_picture(source, old)? != *new_data {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

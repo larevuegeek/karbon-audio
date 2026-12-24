@@ -1,9 +1,10 @@
 //! Choix du backend selon le système, à la compilation : WASAPI (Windows), ALSA (Linux),
 //! CoreAudio (macOS). Ailleurs, aucune sortie locale : le serveur reste utilisable en réseau.
 
-use super::audio_output::{AudioOutput, HardwareFormat, OutputDevice, OutputOptions, OutputState};
+use super::audio_output::{AudioOutput, FallbackOutput, OutputDevice, OutputFallback, OutputOptions};
 use super::device_capabilities::DeviceCapabilities;
-use crate::decoder::{AudioBlock, AudioSpec};
+use super::output_details::{OutputDeviceDetails, SINK_PREFIX};
+use crate::decoder::AudioSpec;
 use std::io;
 
 #[cfg(target_os = "linux")]
@@ -34,6 +35,21 @@ pub fn list_output_devices() -> io::Result<Vec<OutputDevice>> {
     Ok(Vec::new())
 }
 
+/// Sorties avec leur fiche : fabricant, liaison, canaux, accès direct. Sous Linux, les
+/// sorties du serveur son (PulseAudio, PipeWire) puis les cartes `hw:` ; leurs identifiants
+/// s'ouvrent comme les autres. Liste vide (et non erreur) quand la machine n'a pas de son.
+pub fn list_output_details() -> io::Result<Vec<OutputDeviceDetails>> {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    return backend::list_details();
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    Ok(Vec::new())
+}
+
+/// Linux : identifiant d'une sortie du serveur son, absente de `list_output_devices`.
+fn is_sink(query: &str) -> bool {
+    cfg!(target_os = "linux") && query.starts_with(SINK_PREFIX)
+}
+
 /// Ce que la sortie `device_id` (désignée comme pour `OutputOptions::device_id` ; par
 /// défaut, celle du système) accepte sans conversion. Sondé sans rien jouer, en une
 /// fraction de seconde ; une sortie tenue en exclusif par une lecture refuse tout.
@@ -41,6 +57,9 @@ pub fn device_capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabili
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let Some(query) = device_id else { return backend::capabilities(None) };
+        if is_sink(query) {
+            return backend::capabilities(Some(query));
+        }
         match find_output_device(&list_output_devices()?, query)? {
             Some(device) => backend::capabilities(Some(&device.id)),
             // Sous Linux, un nom ALSA absent de la liste (`hw:1,0`) est sondé tel quel.
@@ -63,6 +82,13 @@ pub fn open_audio_output(spec: AudioSpec, options: &OutputOptions) -> io::Result
     let Some(query) = options.device_id.as_deref() else {
         return open_device(spec, None, options);
     };
+    if is_sink(query) {
+        // Sink débranché ou serveur son arrêté : sortie par défaut.
+        return match open_device(spec, Some(query), options) {
+            Err(error) if error.kind() != io::ErrorKind::Unsupported => open_default_instead(spec, query, options),
+            opened => opened,
+        };
+    }
     let devices = list_output_devices()?;
     match find_output_device(&devices, query)? {
         Some(device) => open_device(spec, Some(&device.id), options),
@@ -87,58 +113,7 @@ fn open_device(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions
 
 fn open_default_instead(spec: AudioSpec, query: &str, options: &OutputOptions) -> io::Result<Box<dyn AudioOutput>> {
     let inner = open_device(spec, None, options)?;
-    let mut format = inner.format().clone();
-    let missing = format!("sortie « {query} » introuvable, sortie par défaut");
-    format.note = Some(match format.note.take() {
-        Some(note) => format!("{missing} ; {note}"),
-        None => missing,
-    });
-    Ok(Box::new(NotedOutput { inner, format }))
-}
-
-/// Sortie dont le format porte une note de plus (repli sur la sortie par défaut).
-struct NotedOutput {
-    inner: Box<dyn AudioOutput>,
-    format: HardwareFormat,
-}
-
-impl AudioOutput for NotedOutput {
-    fn format(&self) -> &HardwareFormat {
-        &self.format
-    }
-    fn state(&self) -> OutputState {
-        self.inner.state()
-    }
-    fn set_dither(&mut self, enabled: bool) {
-        self.inner.set_dither(enabled);
-    }
-    fn write(&mut self, block: &AudioBlock<'_>, offset: usize) -> io::Result<usize> {
-        self.inner.write(block, offset)
-    }
-    fn drain(&mut self) -> io::Result<()> {
-        self.inner.drain()
-    }
-    fn pause(&mut self) -> io::Result<()> {
-        self.inner.pause()
-    }
-    fn resume(&mut self) -> io::Result<()> {
-        self.inner.resume()
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-    fn played_frames(&self) -> io::Result<u64> {
-        self.inner.played_frames()
-    }
-    fn latency_frames(&self) -> io::Result<u64> {
-        self.inner.latency_frames()
-    }
-    fn close(&mut self) -> io::Result<()> {
-        self.inner.close()
-    }
-    fn deep_buffer(&self) -> bool {
-        self.inner.deep_buffer()
-    }
+    Ok(FallbackOutput::wrap(inner, Some(OutputFallback::DeviceMissing), Some(format!("sortie « {query} » introuvable, sortie par défaut"))))
 }
 
 /// Trouve un périphérique par identifiant exact, numéro dans la liste (à partir de 1) ou

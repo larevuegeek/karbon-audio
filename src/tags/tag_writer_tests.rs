@@ -68,7 +68,7 @@ fn mp3_file(padding: usize, tail: u8) -> (Vec<u8>, std::ops::Range<usize>) {
     let audio = audio_start..file.len();
     if tail == 2 {
         // APEv2 minimal (un item).
-        let mut ape_items = 7u32.to_le_bytes().to_vec();
+        let mut ape_items = 9u32.to_le_bytes().to_vec();
         ape_items.extend_from_slice(&0u32.to_le_bytes());
         ape_items.extend_from_slice(b"Title\0Ape vieux");
         let mut footer = b"APETAGEX".to_vec();
@@ -141,13 +141,23 @@ fn mp3_tags_rewritten_when_too_large() {
     let written = file.bytes();
     assert!(contains(&written[written.len() - 128..], b"TAGNouveau titre \xE9"));
     assert!(contains(&written, b"Title\0Nouveau titre \xC3\xA9"));
+    // Champ absent de l'APEv2 : écrit dans l'ID3v2 seulement, la fin ne bouge pas.
     let mut again = read_tags(&file.0).unwrap();
     again.set(TagKey::Album, "Album");
-    // L'APEv2 grandit : seule la fin du fichier est réécrite, l'audio ne bouge pas.
     let before = file.bytes().len();
     assert_eq!(write_tags(&file.0, &again, &WriteOptions::default()).unwrap(), WriteOutcome::InPlace);
-    assert!(file.bytes().len() > before);
+    assert_eq!(file.bytes().len(), before);
     assert_eq!(read_tags(&file.0).unwrap().album(), Some("Album"));
+    // L'APEv2 grandit : seule la fin du fichier est réécrite, l'audio ne bouge pas.
+    let mut longer = read_tags(&file.0).unwrap();
+    longer.set(TagKey::Title, "Nouveau titre é, plus long");
+    assert_eq!(write_tags(&file.0, &longer, &WriteOptions::default()).unwrap(), WriteOutcome::InPlace);
+    assert!(file.bytes().len() > before);
+    assert!(contains(&file.bytes(), b"Title\0Nouveau titre \xC3\xA9, plus long"));
+    let mut back = read_tags(&file.0).unwrap();
+    back.set(TagKey::Title, "Nouveau titre é");
+    write_tags(&file.0, &back, &WriteOptions::default()).unwrap();
+    assert_eq!(file.bytes().len(), before);
     check_edited(&file, &bytes[audio.clone()]);
     // Puis raccourcit.
     let mut shorter = read_tags(&file.0).unwrap();
@@ -767,3 +777,99 @@ fn matroska_tags_moved_to_the_end_then_in_place() {
     assert_eq!(read_tags(&file.0).unwrap().get(&TagKey::Comment), Some("Commentaire ajouté"));
     check(&file);
 }
+
+#[test]
+fn popm_is_never_written_twice() {
+    let (bytes, _) = mp3_file(4096, 0);
+    let file = TempFile::new("popm.mp3", &bytes);
+    let mut tags = read_tags(&file.0).unwrap();
+    assert_eq!(tags.rating(), Some(0.8), "POPM 196 : 4 étoiles");
+    tags.set(TagKey::Title, "Autre titre");
+    write_tags(&file.0, &tags, &WriteOptions::default()).unwrap();
+    let written = file.bytes();
+    assert_eq!(written.windows(4).filter(|window| window == b"POPM").count(), 1);
+    assert!(!contains(&written, b"POPM:"), "pas de TXXX « POPM: »");
+    assert_eq!(read_tags(&file.0).unwrap().rating(), Some(0.8));
+}
+
+#[test]
+fn original_id3v2_version_is_kept() {
+    let original = WriteOptions { id3v2_version: Id3v2Version::Original, ..WriteOptions::default() };
+    // Tag 2.3 : reste en 2.3.
+    let (bytes, _) = mp3_file(4096, 0);
+    let file = TempFile::new("keep-v23.mp3", &bytes);
+    write_tags(&file.0, &edited(&file.0), &original).unwrap();
+    assert_eq!(&file.bytes()[..4], b"ID3\x03");
+    // Tag 2.4 : reste en 2.4.
+    write_tags(&file.0, &read_tags(&file.0).unwrap(), &WriteOptions::default()).unwrap();
+    assert_eq!(&file.bytes()[..4], b"ID3\x04");
+    let mut tags = read_tags(&file.0).unwrap();
+    tags.set(TagKey::Title, "Encore");
+    write_tags(&file.0, &tags, &original).unwrap();
+    assert_eq!(&file.bytes()[..4], b"ID3\x04");
+    assert_eq!(read_tags(&file.0).unwrap().title(), Some("Encore"));
+    // Sans tag : 2.3.
+    let file = TempFile::new("keep-none.mp3", &mpeg_frames(6));
+    let mut tags = Tags::default();
+    tags.set(TagKey::Title, "Nouveau");
+    write_tags(&file.0, &tags, &original).unwrap();
+    assert_eq!(&file.bytes()[..4], b"ID3\x03");
+    assert_eq!(read_tags(&file.0).unwrap().title(), Some("Nouveau"));
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn a_read_only_file_is_refused_unless_allowed_and_stays_read_only() {
+    let allowed = WriteOptions { write_read_only: true, ..WriteOptions::default() };
+    for (padding, outcome) in [(4096, WriteOutcome::InPlace), (0, WriteOutcome::Rewritten)] {
+        let (bytes, frames) = flac_file(padding);
+        let file = TempFile::new(&format!("read-only-{padding}.flac"), &bytes);
+        set_read_only(&file.0, true);
+        let tags = edited(&file.0);
+        let refused = write_tags(&file.0, &tags, &WriteOptions::default()).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(file.bytes(), bytes, "fichier intact");
+        assert_eq!(write_tags(&file.0, &tags, &allowed).unwrap(), outcome);
+        check_flac(&file, &frames);
+        assert!(std::fs::metadata(&file.0).unwrap().permissions().readonly(), "attribut remis");
+        set_read_only(&file.0, false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rewritten_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (bytes, frames) = flac_file(0);
+    let file = TempFile::new("mode.flac", &bytes);
+    std::fs::set_permissions(&file.0, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(write_tags(&file.0, &edited(&file.0), &WriteOptions::default()).unwrap(), WriteOutcome::Rewritten);
+    check_flac(&file, &frames);
+    assert_eq!(std::fs::metadata(&file.0).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_briefly_held_file_is_replaced_once_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (bytes, frames) = flac_file(0);
+    let file = TempFile::new("held.flac", &bytes);
+    // Ouvert sans partage de suppression, comme un indexeur : le renommage échoue tant qu'il le tient
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file.0).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
+    assert_eq!(write_tags(&file.0, &edited(&file.0), &WriteOptions::default()).unwrap(), WriteOutcome::Rewritten);
+    release.join().unwrap();
+    check_flac(&file, &frames);
+}
+
+#[path = "tag_parity_tests.rs"]
+mod parity;

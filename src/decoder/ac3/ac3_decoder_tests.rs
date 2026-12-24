@@ -193,3 +193,19 @@ fn never_panics_on_corrupted_or_truncated_streams() {
         }
     }
 }
+
+#[test]
+fn estimates_the_duration_from_the_first_units() {
+    for fixture in [STEREO, SURROUND] {
+        // Court : toutes les unités sont lues. Long (à débit fixe) : même durée que décodé.
+        for repeats in [1, 12] {
+            let mut decoder = open(&fixture.repeat(repeats));
+            assert_eq!(decoder.total_frames(), None);
+            assert_eq!(decoder.estimated_total_frames(), Some(16_896 * repeats as u64));
+            assert_eq!(decode_all(&mut decoder)[0].len(), 16_896 * repeats);
+        }
+    }
+    // Le début reste intact : l'estimation ne consomme rien.
+    let mut decoder = open(STEREO);
+    check_reference(&decode_all(&mut decoder), STEREO_ENERGY, STEREO_SAMPLES);
+}

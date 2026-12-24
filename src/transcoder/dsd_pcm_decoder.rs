@@ -25,6 +25,11 @@ impl DsdPcmDecoder {
         self.inner
     }
 
+    /// Coefficients du premier filtre (passe-bas de Blackman, avant le rééchantillonneur).
+    pub fn filter_taps(&self) -> u32 {
+        self.converter.filter_taps()
+    }
+
     /// `sample_rate` : fréquence PCM rendue (176 400 Hz conseillé pour du DSD64).
     pub fn new(inner: Box<dyn AudioDecoder>, sample_rate: u32) -> io::Result<Self> {
         Self::with_quality(inner, sample_rate, ResamplerQuality::Fast)

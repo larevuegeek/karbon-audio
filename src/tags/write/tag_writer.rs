@@ -11,7 +11,7 @@
 
 use crate::analyser::read_audio_analysis_from;
 use crate::source::format::{AudioFileFormat, AudioFormatResult};
-use crate::tags::tag_model::{PictureData, Tags};
+use crate::tags::tag_model::{PictureData, Tags, resolved_mime};
 use crate::tags::chunks::Flavor;
 use crate::tags::{CachedSource, load_picture};
 use std::fs::File;
@@ -26,6 +26,19 @@ pub enum Id3v2Version {
     /// ID3v2.4 : textes en UTF-8, valeurs multiples normalisées.
     #[default]
     V24,
+    /// Version du tag existant (une 2.2 passe en 2.3) ; 2.3 pour un fichier qui n'en a pas.
+    Original,
+}
+
+impl Id3v2Version {
+    /// Version à écrire, d'après l'ancien tag (`ID3…`) pour `Original`.
+    pub(crate) fn resolve(self, old: Option<&[u8]>) -> Self {
+        match self {
+            Self::Original if old.is_some_and(|old| old.starts_with(b"ID3") && old.get(3) == Some(&4)) => Self::V24,
+            Self::Original => Self::V23,
+            version => version,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +49,15 @@ pub struct WriteOptions {
     /// Réécrit le fichier même si le tag tiendrait sur place (essais).
     #[doc(hidden)]
     pub force_rewrite: bool,
+    /// Fichier en lecture seule (bibliothèque restaurée d'une sauvegarde, copiée d'un CD) :
+    /// écrit quand même, l'attribut levé le temps de l'écriture puis remis. Faux : refusé
+    /// (`PermissionDenied`).
+    pub write_read_only: bool,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
-        Self { id3v2_version: Id3v2Version::V24, padding: 4096, force_rewrite: false }
+        Self { id3v2_version: Id3v2Version::V24, padding: 4096, force_rewrite: false, write_read_only: false }
     }
 }
 
@@ -56,6 +73,16 @@ pub enum WriteOutcome {
 
 pub fn write_tags(path: impl AsRef<Path>, tags: &Tags, options: &WriteOptions) -> io::Result<WriteOutcome> {
     let path = path.as_ref();
+    let lifted = if options.write_read_only { super::file_rewrite::lift_read_only(path)? } else { None };
+    let result = write_writable(path, tags, options);
+    if let Some(permissions) = lifted {
+        // Au mieux : l'écriture faite reste valable même si l'attribut ne revient pas
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+    result
+}
+
+fn write_writable(path: &Path, tags: &Tags, options: &WriteOptions) -> io::Result<WriteOutcome> {
     let (format, tags) = {
         let mut source = CachedSource::new(File::open(path)?)?;
         let format = match read_audio_analysis_from(&mut source)?.format {
@@ -87,9 +114,10 @@ pub fn write_tags(path: impl AsRef<Path>, tags: &Tags, options: &WriteOptions) -
     }
 }
 
-/// Copie des tags dont les images sont chargées depuis le fichier.
+/// Copie des tags dont les images sont chargées depuis le fichier, sans les notes `POPM`.
 fn with_loaded_pictures(source: &mut CachedSource<File>, tags: &Tags) -> io::Result<Tags> {
     let mut tags = tags.clone();
+    tags.remove_popm();
     let len = source.len();
     for picture in &mut tags.pictures {
         if let PictureData::Deferred { offset, len: picture_len } = picture.data {
@@ -98,6 +126,8 @@ fn with_loaded_pictures(source: &mut CachedSource<File>, tags: &Tags) -> io::Res
             }
             picture.data = PictureData::Loaded(load_picture(source, picture)?);
         }
+        // Jamais de type incomplet (« image/ ») ni « image/jpg » écrit.
+        picture.mime = resolved_mime(&picture.mime, picture_bytes(&picture.data));
     }
     Ok(tags)
 }

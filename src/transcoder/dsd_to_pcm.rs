@@ -88,6 +88,11 @@ impl DsdToPcm {
         self.output_rate
     }
 
+    /// Coefficients du passe-bas (fenêtre de Blackman).
+    pub fn filter_taps(&self) -> u32 {
+        (self.tables.len() * 8) as u32
+    }
+
     /// Convertit un bloc DSD (octets MSB-first par canal) ; les échantillons PCM sont ajoutés.
     pub fn process(&mut self, input: &[&[u8]], output: &mut [Vec<f32>]) {
         let window = self.tables.len();

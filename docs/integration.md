@@ -38,9 +38,28 @@ Un fichier ordinaire contient une piste, une image SACD en contient plusieurs. P
 
 - un chemin : `"a.flac"`, `PathBuf` ou `&Path` ;
 - une fiche de bibliothèque : `&LibraryTrack` ;
-- `TrackRef::new("disque.iso", "stereo/3".parse()?)`.
+- `TrackRef::new("disque.iso", "stereo/3".parse()?)` ;
+- `TrackRef::with_range("album.flac", TrackRange::new(start, end))` pour une piste d'une feuille CUE.
 
 En base, une piste se garde comme le couple chemin et `TrackId`. Le `TrackId` s'écrit `1` pour un fichier ordinaire, `stereo/3` ou `multichannel/3` pour une piste de SACD, et se relit avec `parse()`.
+
+**Feuilles CUE.** Un album en un seul fichier se joue piste par piste avec une plage, `TrackRange`. Elle est exprimée en trames CUE de 1/75 s, comme dans `INDEX 01 mm:ss:ff`. L'application lit la feuille et donne au lecteur le vrai fichier :
+
+```rust
+// Piste 3 : de 8:12:40 à 12:01:05 ; la dernière piste n'a pas de fin (`None`).
+let range = TrackRange::new((8 * 60 + 12) * 75 + 40, Some((12 * 60 + 1) * 75 + 5));
+player.enqueue(TrackRef::with_range("album.flac", range))?;
+```
+
+- La piste commence à l'échantillon près (préroulage des formats avec perte compris) et finit au début de la suivante : deux pistes voisines s'enchaînent sans blanc et sans échantillon perdu ni doublé.
+- Le DSD reste du DSD : un album DSF ou DFF avec sa feuille part en DoP, coupé à l'octet.
+- Durée, position et déplacements sont ceux de la piste. Une plage n'est jamais préchargée en mémoire : le fichier porte tout l'album.
+- Le statut et les événements donnent le chemin du fichier, le même pour toutes les pistes : on reconnaît la piste à son `QueueItemId`.
+- Les tags sont ceux du fichier (album, ReplayGain d'album). Un `REM REPLAYGAIN_TRACK_GAIN` de la feuille reste à l'application.
+- Le flux HTTP d'une plage est toujours transcodé : `Original` est refusé, comme pour une piste de SACD.
+- En JSON, le champ `range` est absent quand il n'y a pas de plage : une piste enregistrée avant lui se relit sans changement.
+- Sans lecteur : `open_audio_range(chemin, plage, options)`, ou `RangeDecoder::new(décodeur, plage)` sur une autre source.
+- En ligne de commande : `karbon-audio --play album.dsf --cue 0:00:00,4:12:33,8:01:10` joue le fichier découpé en pistes qui commencent à ces positions.
 
 ## Bibliothèque : `LibraryScanner`
 
@@ -102,7 +121,7 @@ En mode `StreamFormat::Auto` (défaut), le fichier est envoyé **tel quel** quan
 
 **Reprise en cours de piste.** `start_seconds` fait partir le flux transcodé de cette position ; la durée annoncée dans l'en-tête FLAC est alors celle qui reste. C'est ce qu'il faut pour le saut temporel DLNA d'un flux converti (taille inconnue, pas de saut à l'octet) : annoncer `DLNA.ORG_OP=10`, lire l'en-tête de requête `TimeSeekRange.dlna.org: npt=<début>-`, ouvrir le flux avec `start_seconds = début` et répondre `TimeSeekRange.dlna.org: npt=<début>-<fin>/<durée>`.
 
-**Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD. `Flac` et `Wav` transcodent toujours.
+**Formes imposées.** `Original` envoie le fichier sans le regarder ; il est refusé pour une piste de SACD ou une plage de feuille CUE. `Flac` et `Wav` transcodent toujours.
 
 **Ce que le client sait lire : `open_stream_for`.** `open_stream` suit la règle d'un navigateur. Une application ou un lecteur réseau qui annonce ses formats passe par `open_stream_for(track, &options, &ClientFormats)` : en `Auto`, le fichier part tel quel s'il le lit, sinon transcodé dans le meilleur format qu'il accepte, FLAC, puis WAVE, puis AAC. Aucun format commun : erreur `ErrorKind::Unsupported`.
 
@@ -181,11 +200,37 @@ player.set_repeat(RepeatMode::All)?;
 
 **Sortie perdue.** Une sortie qui cesse de répondre en pleine lecture (DAC débranché, casque éteint) est refermée, l'événement `OutputLost` est émis, et la lecture reprend là où on l'entendait : sur la même sortie si elle est revenue, sinon sur celle par défaut. En pause, la reprise attend `resume()`. Après trois pannes en 30 s, l'erreur remonte (`Error`) et la lecture s'arrête.
 
+**Raison d'un repli.** Quand la sortie demandée n'est pas obtenue, `status().chain.fallback` en donne la raison sous forme de code (`OutputFallback`, `#[non_exhaustive]`, sérialisé en `snake_case`), pour l'afficher dans la langue de l'interface. `HardwareFormat::note` le dit en clair pour un journal.
+
+| Valeur | Cas |
+| --- | --- |
+| `DeviceMissing` | sortie désignée introuvable : sortie par défaut |
+| `DeviceBusy` | une autre application tient la sortie en exclusif : partagé, ou DSD converti en PCM |
+| `FormatRefused` | format refusé en exclusif : partagé, ou rééchantillonné par le lecteur |
+| `NoDirectAccess` | Linux : pas d'accès `hw:` pour cette sortie |
+| `DopRefused` | ni DSD natif ni DoP : DSD converti en PCM |
+| `Unavailable` | autre échec de l'exclusif |
+
+La raison donnée par la sortie ouverte l'emporte sur celle de la conversion qu'elle a imposée : un DSD converti parce que le DAC est occupé donne `DeviceBusy`, pas `DopRefused`. Une piste jouée telle qu'elle a été demandée a `fallback: None`.
+
 **Canaux.** Une carte qui refuse le mono le reçoit sur ses deux premières voies ; une sortie HDMI qui n'ouvre en exclusif que 6 ou 8 canaux reçoit la stéréo sur ses deux premières voies, les autres en silence. Les échantillons restent intacts (bit-perfect), et `status().chain.expanded_to` donne le nombre de canaux ouverts. Ces formats plus larges ne sont essayés que si la carte refuse le format d'origine.
 
 **Mode partagé.** En partagé (mélangeur du système, en flottant), la sortie reste ouverte d'une piste à l'autre : un changement de profondeur ne la rouvre pas, et une piste à une autre fréquence est rééchantillonnée vers celle de la sortie ouverte, sans coupure. En exclusif, chaque format natif rouvre la carte, pour rester bit-perfect.
 
-**Capacités d'une sortie.** `device_capabilities(device_id)` interroge une sortie sans la garder ouverte : fréquences et profondeurs acceptées en exclusif, flottant, fréquences DoP (DSD64 à DSD256) et format du mélangeur partagé. Sous Linux, seuls les périphériques `hw:` sont interrogés ; les autres rendent des capacités vides. `karbon-audio --list-devices` les affiche.
+**Capacités d'une sortie.** `device_capabilities(device_id)` interroge une sortie sans la garder ouverte : fréquences et profondeurs acceptées en exclusif, flottant, fréquences DoP (DSD64 à DSD256) et format du mélangeur partagé ; sous macOS, aussi les tailles de tampon que le pilote accepte (`buffer_frames`). Sous Linux, seuls les périphériques `hw:` sont interrogés ; les autres rendent des capacités vides. Une carte USB tenue par le serveur son est lue dans `/proc/asound/cardN/stream0` au lieu d'une erreur. Une sortie du serveur son (`sink:…`) donne les capacités de sa carte et le format de son mélangeur. `karbon-audio --list-devices` les affiche.
+
+**Fiche d'une sortie.** `list_output_details()` rend une `OutputDeviceDetails` (`#[non_exhaustive]`) par sortie :
+
+| Champ | Contenu |
+|---|---|
+| `id`, `name`, `is_default` | Comme `OutputDevice` (`device()` la redonne). |
+| `manufacturer` | Fabricant : macOS, et serveur son sous Linux. |
+| `adapter` | Matériel derrière la sortie : interface Windows, carte ALSA. |
+| `bus` | `DeviceBus` : `Internal`, `Usb`, `Hdmi`, `DisplayPort`, `Bluetooth`, `Thunderbolt`, `FireWire`, `Network`, `Virtual` (sérialisé en `snake_case`). |
+| `max_channels` | Canaux de la sortie. |
+| `direct_id` | Ce qui s'ouvre en exclusif ou en DoP. Windows et macOS : l'identifiant lui-même. Linux : la carte `hw:` derrière une sortie du serveur son. `None` : pas d'accès direct (Bluetooth). |
+
+Sous Windows et macOS, la liste suit `list_output_devices()`. Sous Linux, elle donne d'abord les sorties du serveur son (PulseAudio, ou PipeWire par pipewire-pulse), avec des identifiants `sink:<nom>` et le sink par défaut marqué, puis les cartes `hw:` ; `default` n'y figure que sans serveur son. `list_output_devices()` ne change pas : un identifiant `sink:…` s'ouvre quand même, et une sortie du serveur son ouverte en exclusif ou en DSD passe par sa carte `hw:` (repli partagé vers le sink si la carte est occupée). Un sink débranché pendant la lecture est signalé (`OutputLost`) au lieu d'être remplacé en silence ; introuvable à l'ouverture, il laisse place à la sortie par défaut (`DeviceMissing`).
 
 **Erreurs de lecture.** Une erreur de lecture passagère (partage réseau qui décroche) rouvre le fichier jusqu'à trois fois, après 0,5, 1 puis 2 s, et reprend à l'échantillon où la lecture s'était arrêtée, sans nouvel événement `TrackStarted`. Un fichier corrompu, un flux en direct ou une piste déjà chargée en mémoire ne sont pas réessayés. Au-delà, l'erreur remonte et la piste suivante est jouée.
 
@@ -209,13 +254,13 @@ Modifier la file pendant la lecture ne coupe pas la piste entendue. Les pistes d
 - état, entrée et chemin en cours ;
 - position et durée en secondes (durée estimée quand le fichier ne l'annonce pas : MP3 sans en-tête Xing) ;
 - format joué (`source`) et format matériel (`hardware`, avec sa note : repli, conversion) ;
-- `chain` : ce que le lecteur fait du son, pour un écran « chaîne audio » — codec, format décodé, DSD converti en PCM, réduction stéréo, fréquence d'origine si rééchantillonné, gain ReplayGain appliqué ;
+- `chain` : ce que le lecteur fait du son, pour un écran « chaîne audio » — codec, format décodé, DSD converti en PCM, réduction stéréo, fréquence d'origine si rééchantillonné, gain ReplayGain appliqué, et `fallback`, la raison d'un repli (voir plus bas) ;
 - `stream_tags` : tags portés par le flux entendu (radio Ogg chaînée), `None` pour un fichier ;
 - secondes en tampon, volume et dernière erreur.
 
 La position suit l'horloge de la carte, latence comprise.
 
-**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished`, `Error`, `OutputLost` et `TagsChanged` (radio Ogg chaînée, voir plus bas). `PlayerEvent`, `PlayerStatus` et `PlaybackChain` sont `#[non_exhaustive]` : un `match` garde un cas `_`, et de nouveaux champs ou événements pourront s'ajouter sans casser l'intégration. Les événements se lisent de trois façons :
+**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished`, `Error`, `OutputLost`, `TagsChanged` (radio Ogg chaînée, voir plus bas) et `BufferUnderrun` (silence dû à une lecture trop lente, voir DoP). `PlayerEvent`, `PlayerStatus` et `PlaybackChain` sont `#[non_exhaustive]` : un `match` garde un cas `_`, et de nouveaux champs ou événements pourront s'ajouter sans casser l'intégration. Les événements se lisent de trois façons :
 
 ```rust
 let mut events = player.subscribe();
@@ -256,15 +301,29 @@ let player = AudioPlayer::with_options(PlayerOptions {
 
 **Sans blanc.** Deux pistes de même format s'enchaînent dans le même flux, sans rouvrir la carte ni insérer de silence. C'est le cas d'un album en DSD, en DoP comme en natif.
 
-**DoP.** Le flux DoP n'est jamais interrompu : la suite des marqueurs `0x05`/`0xFA` reste continue entre deux pistes et pendant une pause.
+**DoP.** Le flux DoP n'est jamais interrompu : la suite des marqueurs `0x05`/`0xFA` reste continue entre deux pistes, pendant une pause, pendant un saut ou un déplacement, et quand la lecture prend du retard.
 
 - Une amorce de silence DSD (`dop_preroll_ms`, 100 ms) précède le premier morceau, le temps que le DAC verrouille le mode DSD sans laisser passer de bruit.
 - La pause envoie du silence DSD (`0x69`) au lieu d'arrêter le flux. Le DAC ne bascule donc pas en PCM, ce qui évite le « pop » à la reprise.
+- Tampon vide (disque en veille, iCloud qui télécharge, piste suivante longue à ouvrir) : la carte reçoit du silence DSD au lieu de rien. Sans lui, WASAPI rejouerait sa dernière période ou des zéros PCM, et ALSA s'arrêterait : le DAC décrocherait du DSD. La musique reprend là où elle s'était arrêtée.
+- Un saut ou un déplacement joue du silence jusqu'à ce que la carte l'entende, puis continue le même flux pendant l'ouverture du fichier, sans le vider : pas de nouvelle amorce, pas de décrochage.
+- Réserve plus longue en DSD : `dsd_buffer_seconds` (20 s) au lieu de `buffer_seconds`. Le DSD garde ses octets bruts : 14 Mo en DSD64, 28 Mo en DSD128, 56 Mo en DSD256, 113 Mo en DSD512.
 - Ce silence n'est pas compté dans la position.
+
+**Retard de lecture.** Quand le tampon s'est vidé en pleine lecture et que le silence s'est entendu au moins 300 ms, `PlayerEvent::BufferUnderrun { item, path, position_seconds, silence_seconds }` est émis au retour de la musique : de quoi l'écrire dans un journal (« 2,4 s de silence à 3:12 : le fichier n'arrive pas assez vite »). Il vaut pour tous les formats ; une pause, un déplacement, un départ ou un arrêt n'en émettent pas. La fin d'une piste part toujours avant l'ouverture de la suivante : une suivante lente fait un silence entre les deux, jamais avant la fin du morceau.
 
 **PCM.** Pause, déplacement et arrêt se font par un micro-fondu de 5 ms (sortie, puis entrée à la reprise) ; un changement de volume suit une rampe de 10 ms. `anti_pop: false` désactive ces protections.
 
 **Pause prolongée.** Par défaut, la sortie reste ouverte pendant toute la pause : la reprise est instantanée, mais la carte n'est pas rendue (en exclusif, aucune autre application ne peut s'en servir ; le DAC ne se met pas en veille). Avec `release_after_pause: Some(Duration::from_secs(15))`, une pause plus longue que ce délai rend la sortie. La position entendue est gardée, comme un déplacement pendant la pause ; la reprise rouvre la sortie (quelques centaines de millisecondes, jusqu'à 1,6 s sur certains DAC USB) et repart de là, avec le fondu d'entrée. Un flux en direct repart du direct.
+
+**DSD en PCM.** Un DAC qui ne connaît pas le DoP accepte quand même le flux, qui n'est pour lui que du PCM 24 bits, et le joue comme un souffle à plein niveau : le DoP ne se détecte pas. Avec `dsd_output: DsdOutput::Pcm`, le DSD est toujours converti en PCM (176,4 kHz, 192 kHz pour la famille 48 kHz), sans essai de DoP ; la sortie suit alors `exclusive` (partagée, le son des autres applications n'est pas coupé). La chaîne le dit par `dsd_to_pcm` (et `dsd_filter_taps`, la longueur du passe-bas), sans `fallback` : c'est une conversion demandée, pas un repli. Par défaut (`Native`), le DSD part en natif ou en DoP, en exclusif même si la sortie est réglée en partagé.
+
+**DSD multicanal sur un DAC stéréo.** La zone multicanal d'un SACD (ou un DSF 5.1) sur un DAC qui refuse plus de deux canaux suit `multichannel_dsd` :
+
+- `MultichannelDsd::Pcm` (par défaut) : converti en PCM 176,4 kHz (192 kHz pour la famille 48 kHz), puis réduit en stéréo selon ITU-R BS.775.
+- `MultichannelDsd::StereoDsd` : réduit en stéréo de la même façon, puis recodé en DSD au même débit par un modulateur sigma-delta d'ordre 5. Le DAC reste en DSD (DoP ou natif) ; une zone stéréo qui suit s'enchaîne sans rouvrir la carte. Ce n'est plus le flux d'origine : la chaîne le dit (`dsd_remodulated` et `downmixed`), la pastille bit-perfect aussi. Si le DAC refuse aussi le DSD stéréo, la piste passe en PCM réduit depuis la source, comme avec `Pcm`. Le recodage tient 12 fois le temps réel en DSD64 et 4 fois en DSD256, sur un seul cœur. Il existe aussi en décodeur : `transcoder::DsdStereoRemodulator`.
+
+**Après l'arrêt.** `stop()` et la fin de la file gardent la sortie ouverte le temps de `keep_output_after_stop` : 5 s en exclusif (DoP et DSD natif compris), 30 s en partagé. Une lecture relancée dans ce délai repart aussitôt sur la même sortie, sans la rouvrir (1,5 à 2,5 s sur un DAC USB). En DoP, la carte reçoit du silence DSD pendant le délai : le DAC reste en DSD et la reprise se fait sans amorce. Les événements `TrackEnded` et `QueueFinished` partent quand la fin est entendue. À l'échéance, la sortie est rendue au système ; un autre format à jouer la ferme et la rouvre comme d'habitude. `KeepOutput::NEVER` ferme dès l'arrêt, comme avant. `release_output()` rend la sortie tout de suite (sortie gardée, ou ouverte pendant une pause) : avant de changer de réglage de sortie, ou quand une autre application doit prendre la carte. La fermeture du lecteur la rend aussi.
 
 **Fondu enchaîné.** Il est désactivé par défaut. Avec `crossfade: Some(CrossfadeSettings { duration_ms: 5000, skip_same_album: true })`, les deux pistes sont mélangées à puissance constante (cos/sin) pendant `duration_ms`.
 
@@ -351,7 +410,9 @@ player.play(Path::new("radio://exemple.org/flux"))?;
 - une sortie à soi (diffusion réseau, enregistrement) qui reçoit les blocs comme une carte ;
 - ou une enveloppe de `system_opener()` : réserver le périphérique avant de l'ouvrir, écarter un format.
 
-Un refus `ErrorKind::Unsupported` est rattrapé par le lecteur : le DSD est converti en PCM, le multicanal réduit en stéréo, et une fréquence refusée fait essayer les autres (la plus proche de la même famille d'abord), puis rééchantillonner. Une sortie qui n'accepte que le 44,1 kHz stéréo refuse donc simplement le reste. Seul le mode exclusif strict se replie ensuite en partagé ; sinon l'erreur remonte.
+Une enveloppe transmet `AudioOutput::fallback()` de la sortie enveloppée, pour que la raison d'un repli reste visible. Une sortie à soi renvoie `None` par défaut.
+
+Un refus `ErrorKind::Unsupported` est rattrapé par le lecteur : le DSD est converti en PCM, le multicanal réduit en stéréo (ou recodé en DSD stéréo, voir plus bas), et une fréquence refusée fait essayer les autres (la plus proche de la même famille d'abord), puis rééchantillonner. Une sortie qui n'accepte que le 44,1 kHz stéréo refuse donc simplement le reste. Seul le mode exclusif strict se replie ensuite en partagé ; sinon l'erreur remonte.
 
 Une sortie réseau qui garde plusieurs secondes de son d'avance le signale par `AudioOutput::deep_buffer()` : la pause vide alors l'appareil tout de suite, sans fondu ni attente, et la reprise repart de ce qui a été entendu.
 
@@ -376,6 +437,7 @@ target.close();   // changement de sortie : fin de session tout de suite
 - **Session.** Les clones d'un `AirplayTarget` partagent la même session : elle reste ouverte d'une piste à l'autre (silence entre deux pistes) et se ferme seule après 30 s sans lecture.
 - **Latence.** Environ 2 s entre l'écriture et l'écoute : `played_frames` suit ce que l'appareil joue, la position du lecteur aussi.
 - **Coupure.** Un appareil perdu fait échouer l'écriture (`ConnectionAborted`, avec son nom) dès la requête suivante (pause, affichage, ou maintien de connexion toutes les 10 s) : le lecteur s'arrête et émet `PlayerEvent::Error` avec ce message.
+- **Cause.** `target.failure()` dit pourquoi l'appareil ne joue pas, de quoi afficher un message traduit : `Unreachable`, `Busy` (pris par un autre émetteur), `PasswordRequired`, `Refused` ou `Lost` (coupé pendant la lecture).
 - **Bit-perfect.** Une source 16 bits stéréo à 44,1 kHz arrive telle quelle ; le reste est converti avec dither si le lecteur l'active.
 
 ## Récapitulatif des valeurs par défaut
@@ -383,7 +445,9 @@ target.close();   // changement de sortie : fin de session tout de suite
 | Réglage | Défaut |
 | --- | --- |
 | `buffer_seconds` | 10 s décodées d'avance |
+| `dsd_buffer_seconds` | 20 s pendant une piste jouée en DSD (natif ou DoP) |
 | `preload_bytes` | 512 Mio : la piste suivante est lue en mémoire si elle tient dedans |
+| `load_network_files` | faux ; vrai : un fichier de partage réseau passe en mémoire pendant qu'il joue, puis est lâché (sous Windows, ses tags peuvent alors être réécrits) |
 | `resampler_quality` | `High` (≈ 137 dB), seulement si la carte refuse la fréquence ; vaut aussi pour la conversion DSD → PCM |
 | `replay_gain` | désactivé |
 | `volume` | 1,0 (bit-perfect) |
@@ -393,3 +457,6 @@ target.close();   // changement de sortie : fin de session tout de suite
 | `equalizer` | désactivé ; préampli automatique quand on l'active |
 | `speed` | 1,0 (aucun traitement) |
 | `release_after_pause` | désactivé (sortie gardée pendant la pause) |
+| `keep_output_after_stop` | 5 s en exclusif et DSD, 30 s en partagé |
+| `multichannel_dsd` | `Pcm` : DSD multicanal converti en PCM puis réduit en stéréo |
+| `dsd_output` | `Native` : DSD natif ou DoP, PCM seulement si la sortie le refuse |

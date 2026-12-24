@@ -1,6 +1,7 @@
 //! Client RTSP d'AirPlay 1 : requêtes texte sur une connexion TCP gardée ouverte, et un
 //! fil qui les envoie sans jamais faire attendre l'envoi du son.
 
+use super::airplay_failure::RtspRefusal;
 use crate::util::system_random::random_u64;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -88,7 +89,7 @@ impl Rtsp {
         self.stream.write_all(&packet).map_err(context)?;
         let response = self.read_response().map_err(context)?;
         if response.status != 200 {
-            return Err(io::Error::other(format!("{method} refusé ({})", response.status)));
+            return Err(io::Error::other(RtspRefusal { method: method.to_string(), status: response.status }));
         }
         Ok(response)
     }

@@ -44,7 +44,7 @@ impl ApeFooter {
 }
 
 /// Nom d'item APE d'une image (`Cover Art (Front)`…).
-fn picture_kind(key: &str) -> Option<PictureKind> {
+pub(crate) fn picture_kind(key: &str) -> Option<PictureKind> {
     let inner = key.strip_prefix("Cover Art (")?.strip_suffix(')')?;
     Some(match inner.to_ascii_lowercase().as_str() {
         "front" => PictureKind::FrontCover,
@@ -82,6 +82,62 @@ fn mime_of(name: &str, data: &[u8]) -> String {
     } else {
         String::new()
     }
+}
+
+/// Item d'un tag APE en mémoire.
+pub(crate) struct ApeItem<'a> {
+    pub name: String,
+    pub flags: u32,
+    pub value: &'a [u8],
+    /// Item entier (taille, drapeaux, clé, valeur).
+    pub raw: &'a [u8],
+}
+
+impl ApeItem<'_> {
+    pub(crate) fn is_binary(&self) -> bool {
+        (self.flags >> 1) & 3 == 1
+    }
+
+    pub(crate) fn is_text(&self) -> bool {
+        (self.flags >> 1) & 3 == 0
+    }
+}
+
+/// Items d'un tag APE complet (en-tête facultatif, items, pied) ; `None` s'il est abîmé :
+/// en-tête et pied qui divergent, item qui déborde, clé illisible, nombre d'items faux.
+pub(crate) fn parse_ape_items(tag: &[u8]) -> Option<Vec<ApeItem<'_>>> {
+    let footer = ApeFooter::parse(tag.get(tag.len().checked_sub(APE_FOOTER_LEN)?..)?)?;
+    if !matches!(footer.version, 1000 | 2000) || footer.total_len() != tag.len() as u64 {
+        return None;
+    }
+    let start = if footer.has_header() {
+        let header = ApeFooter::parse(tag)?;
+        if header.size != footer.size || header.items != footer.items || header.version != footer.version {
+            return None;
+        }
+        APE_FOOTER_LEN
+    } else {
+        0
+    };
+    let items_end = tag.len() - APE_FOOTER_LEN;
+    let mut items = Vec::new();
+    let mut position = start;
+    for _ in 0..footer.items {
+        let head = tag.get(position..position + 8).filter(|_| position + 8 <= items_end)?;
+        let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+        let flags = u32::from_le_bytes(head[4..].try_into().unwrap());
+        let name_len = tag[position + 8..items_end].iter().position(|&byte| byte == 0)?;
+        let name = &tag[position + 8..position + 8 + name_len];
+        if name.is_empty() || !name.iter().all(|byte| (0x20..=0x7E).contains(byte)) {
+            return None;
+        }
+        let value_start = position + 9 + name_len;
+        let value_end = value_start.checked_add(len).filter(|&end| end <= items_end)?;
+        items.push(ApeItem { name: String::from_utf8_lossy(name).into_owned(), flags, value: &tag[value_start..value_end], raw: &tag[position..value_end] });
+        position = value_end;
+    }
+    // Reste après le dernier item : seulement du remplissage nul.
+    tag[position..items_end].iter().all(|&byte| byte == 0).then_some(items)
 }
 
 /// Lit le tag APE dont le pied (32 octets) commence à `footer_position`.
@@ -138,7 +194,8 @@ pub fn read_apev2(source: &mut (impl Read + Seek), footer_position: u64, footer:
 
 fn add_text(tags: &mut Tags, key: TagKey, value: &[u8]) {
     for part in value.split(|&byte| byte == 0) {
-        let text = String::from_utf8_lossy(part);
+        // UTF-8 invalide (APEv1, vieux logiciels) : octets gardés un à un, en Latin-1.
+        let text = std::str::from_utf8(part).map_or_else(|_| part.iter().map(|&byte| char::from(byte)).collect(), str::to_string);
         let text = text.trim_end_matches('\0');
         if text.is_empty() {
             continue;

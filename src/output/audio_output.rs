@@ -129,6 +129,38 @@ pub struct OutputOptions {
     pub strict_exclusive: bool,
 }
 
+/// Pourquoi la sortie demandée (périphérique choisi, exclusif, DoP) n'a pas été obtenue.
+/// La `note` de `HardwareFormat` le dit en clair pour un journal ; ce code sert à
+/// l'afficher dans la langue de l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum OutputFallback {
+    /// Sortie désignée introuvable (débranchée, renommée) : sortie par défaut.
+    DeviceMissing,
+    /// Une autre application tient le périphérique en exclusif.
+    DeviceBusy,
+    /// Le périphérique refuse le format en exclusif : partagé, ou rééchantillonné.
+    FormatRefused,
+    /// Linux : pas d'accès direct (`hw:`) pour cette sortie.
+    NoDirectAccess,
+    /// Le périphérique ne prend pas le DSD (ni natif ni DoP) : converti en PCM.
+    DopRefused,
+    /// Autre échec d'ouverture en exclusif.
+    Unavailable,
+}
+
+impl OutputFallback {
+    /// Raison d'un refus d'ouverture, d'après le type de l'erreur.
+    pub fn from_error(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::ResourceBusy => Self::DeviceBusy,
+            io::ErrorKind::Unsupported => Self::FormatRefused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputState {
     /// Ouvert, rien n'est en cours de restitution (avant le premier tampon ou après flush/drain).
@@ -180,6 +212,77 @@ pub trait AudioOutput: Send {
     /// position entendue.
     fn deep_buffer(&self) -> bool {
         false
+    }
+
+    /// Raison d'un repli à l'ouverture, `None` si la sortie est celle demandée. Une sortie
+    /// qui en enveloppe une autre (`system_opener()`) la transmet.
+    fn fallback(&self) -> Option<OutputFallback> {
+        None
+    }
+}
+
+/// Sortie ouverte en repli : la raison, et une note ajoutée au format.
+pub(crate) struct FallbackOutput {
+    inner: Box<dyn AudioOutput>,
+    format: HardwareFormat,
+    fallback: OutputFallback,
+}
+
+impl FallbackOutput {
+    /// `inner` tel quel sans raison ; sinon enveloppé, `note` placée devant la sienne.
+    pub(crate) fn wrap(inner: Box<dyn AudioOutput>, fallback: Option<OutputFallback>, note: Option<String>) -> Box<dyn AudioOutput> {
+        let Some(fallback) = fallback else { return inner };
+        let mut format = inner.format().clone();
+        if let Some(note) = note {
+            format.note = Some(match format.note.take() {
+                Some(own) => format!("{note} ; {own}"),
+                None => note,
+            });
+        }
+        Box::new(Self { inner, format, fallback })
+    }
+}
+
+impl AudioOutput for FallbackOutput {
+    fn format(&self) -> &HardwareFormat {
+        &self.format
+    }
+    fn state(&self) -> OutputState {
+        self.inner.state()
+    }
+    fn set_dither(&mut self, enabled: bool) {
+        self.inner.set_dither(enabled);
+    }
+    fn write(&mut self, block: &AudioBlock<'_>, offset: usize) -> io::Result<usize> {
+        self.inner.write(block, offset)
+    }
+    fn drain(&mut self) -> io::Result<()> {
+        self.inner.drain()
+    }
+    fn pause(&mut self) -> io::Result<()> {
+        self.inner.pause()
+    }
+    fn resume(&mut self) -> io::Result<()> {
+        self.inner.resume()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+    fn played_frames(&self) -> io::Result<u64> {
+        self.inner.played_frames()
+    }
+    fn latency_frames(&self) -> io::Result<u64> {
+        self.inner.latency_frames()
+    }
+    fn close(&mut self) -> io::Result<()> {
+        self.inner.close()
+    }
+    fn deep_buffer(&self) -> bool {
+        self.inner.deep_buffer()
+    }
+    /// Celle du repli le plus visible : la sortie par défaut l'emporte sur l'exclusif refusé.
+    fn fallback(&self) -> Option<OutputFallback> {
+        Some(self.fallback)
     }
 }
 

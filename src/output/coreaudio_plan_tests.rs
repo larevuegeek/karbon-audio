@@ -21,7 +21,7 @@ fn ranged(format: StreamDescription, min: f64, max: f64) -> RangedFormat {
 }
 
 #[test]
-fn frequences_declarees_discretes_et_plages() {
+fn declared_rates_discrete_and_ranges() {
     let ranges = [(44_100.0, 44_100.0), (48_000.0, 48_000.0), (88_200.0, 192_000.0)];
     assert!(rate_declared(&ranges, 44_100));
     assert!(rate_declared(&ranges, 96_000));
@@ -37,7 +37,7 @@ fn frequences_declarees_discretes_et_plages() {
 }
 
 #[test]
-fn porteur_dop_declare_ou_non() {
+fn dop_carrier_rate_declared_or_not() {
     // DAC UAC1 plafonné à 96 kHz : aucun porteur DoP.
     let uac1 = [(44_100.0, 44_100.0), (48_000.0, 48_000.0), (96_000.0, 96_000.0)];
     assert!(!rate_declared(&uac1, dop_pcm_rate(2_822_400)));
@@ -48,7 +48,7 @@ fn porteur_dop_declare_ou_non() {
 }
 
 #[test]
-fn prefere_24_bits_entier_puis_32() {
+fn prefers_24_bit_integer_then_32() {
     let list = [
         ranged(integer(16, 2, 2), 44_100.0, 192_000.0),
         ranged(integer(32, 4, 2), 44_100.0, 192_000.0),
@@ -63,7 +63,7 @@ fn prefere_24_bits_entier_puis_32() {
 }
 
 #[test]
-fn format_courant_garde_a_egalite() {
+fn current_format_kept_on_a_tie() {
     let packed = integer(24, 3, 2);
     let in32 = integer(24, 4, 2);
     let list = [ranged(packed, 44_100.0, 96_000.0), ranged(in32, 44_100.0, 96_000.0)];
@@ -74,7 +74,7 @@ fn format_courant_garde_a_egalite() {
 }
 
 #[test]
-fn ecarte_flottant_non_mixable_mauvais_canaux_et_frequence() {
+fn rejects_unmixable_float_wrong_channels_and_rate() {
     let mut float = integer(32, 4, 2);
     float.format_flags = FLAG_IS_FLOAT | FLAG_IS_PACKED;
     let mut non_mixable = integer(24, 4, 2);
@@ -100,7 +100,7 @@ fn ecarte_flottant_non_mixable_mauvais_canaux_et_frequence() {
 }
 
 #[test]
-fn entier_trop_etroit_avant_flottant() {
+fn too_narrow_integer_before_float() {
     let mut float = integer(32, 4, 2);
     float.format_flags = FLAG_IS_FLOAT | FLAG_IS_PACKED;
     let list = [ranged(float, 44_100.0, 96_000.0), ranged(integer(16, 2, 2), 44_100.0, 96_000.0)];
@@ -108,7 +108,7 @@ fn entier_trop_etroit_avant_flottant() {
 }
 
 #[test]
-fn dop_exige_24_bits() {
+fn dop_requires_24_bits() {
     let only16 = [ranged(integer(16, 2, 2), 44_100.0, 352_800.0)];
     assert_eq!(choose_physical_format(&only16, None, 176_400, 2, 24, true), None);
     let with24 = [ranged(integer(16, 2, 2), 44_100.0, 352_800.0), ranged(integer(24, 3, 2), 44_100.0, 352_800.0)];
@@ -116,7 +116,7 @@ fn dop_exige_24_bits() {
 }
 
 #[test]
-fn pcm_profondeur_moindre_en_dernier_recours() {
+fn lower_pcm_depth_as_last_resort() {
     let only16 = [ranged(integer(16, 2, 2), 44_100.0, 48_000.0)];
     // Source 16 bits : le 16 bits suffit (bit-perfect).
     assert_eq!(choose_physical_format(&only16, None, 44_100, 2, 16, false).unwrap().bits_per_channel, 16);
@@ -152,7 +152,7 @@ fn verdict_bit_perfect() {
 }
 
 #[test]
-fn verdict_sans_hog_ni_frequence() {
+fn verdict_without_hog_or_rate() {
     let p24 = physical(24);
     let source = SampleFormat::Int { bits: 16 };
     let check = ExclusiveCheck { source, hog: false, rate_confirmed: true, physical: Some(&p24) };
@@ -164,7 +164,7 @@ fn verdict_sans_hog_ni_frequence() {
 }
 
 #[test]
-fn disposition_memoire_asbd() {
+fn asbd_memory_layout() {
     // AudioStreamBasicDescription : un f64 puis huit u32.
     assert_eq!(size_of::<StreamDescription>(), 40);
     assert_eq!(align_of::<StreamDescription>(), 8);

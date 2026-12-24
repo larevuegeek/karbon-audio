@@ -1,4 +1,5 @@
 use super::super::airplay_alac::tests::decode_stereo;
+use super::super::airplay_failure::AirplayFailure;
 use super::super::airplay_output::AirplayTarget;
 use super::*;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
@@ -338,8 +339,47 @@ fn a_lost_device_fails_the_output() {
     let error = result.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     assert!(error.to_string().contains("Enceinte d'essai : FLUSH"), "{error}");
+    assert_eq!(target.failure(), Some(AirplayFailure::Lost));
     drop(output);
     target.close();
+}
+
+/// Appareil qui répond `status` à toute requête.
+fn refusing_device(status: u16) -> AirplayDevice {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else { return };
+        let _ = stream.read(&mut [0u8; 2048]);
+        let _ = stream.write_all(format!("RTSP/1.0 {status} No\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").as_bytes());
+        // Fermée par l'autre côté : la réponse n'est pas perdue.
+        let _ = stream.read(&mut [0u8; 16]);
+    });
+    AirplayDevice {
+        id: "refus".into(),
+        name: "Enceinte prise".into(),
+        model: String::new(),
+        ip: Ipv4Addr::LOCALHOST,
+        port,
+        encryption: AirplayEncryption::None,
+        display: AirplayDisplay::default(),
+    }
+}
+
+#[test]
+fn a_refused_session_says_why() {
+    let opened = |device: AirplayDevice| {
+        let target = AirplayTarget::new(device);
+        assert_eq!(target.failure(), None);
+        assert!(target.open(spec(2, SampleFormat::Int { bits: 16 }), &OutputOptions::default()).is_err());
+        target.failure()
+    };
+    for (status, failure) in [(453, AirplayFailure::Busy), (401, AirplayFailure::PasswordRequired), (500, AirplayFailure::Refused)] {
+        assert_eq!(opened(refusing_device(status)), Some(failure), "{status}");
+    }
+    // Plus personne à cette adresse.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert_eq!(opened(AirplayDevice { port, ..refusing_device(200) }), Some(AirplayFailure::Unreachable));
 }
 
 #[test]

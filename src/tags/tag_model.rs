@@ -247,6 +247,51 @@ pub struct Picture {
     pub data: PictureData,
 }
 
+/// Type MIME d'une image d'après ses premiers octets (JPEG, PNG, GIF, BMP, WebP).
+pub(crate) fn sniff_mime(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if head.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if head.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Type MIME rangé (« image/jpg », « JPG », « png »… → `image/jpeg`, `image/png`) ; vide
+/// s'il est vide, incomplet (« image/ ») ou nu et inconnu.
+pub(crate) fn clean_mime(mime: &str) -> String {
+    let lower = mime.trim().trim_end_matches('\0').to_ascii_lowercase();
+    let (sub, prefixed) = match lower.strip_prefix("image/") {
+        Some(sub) => (sub, true),
+        None if lower.contains('/') => return lower,
+        None => (lower.as_str(), false),
+    };
+    let known = match sub {
+        "jpg" | "jpeg" | "jpe" | "pjpeg" => "jpeg",
+        "png" | "x-png" => "png",
+        "bmp" | "x-bmp" | "x-ms-bmp" => "bmp",
+        "gif" | "webp" | "tiff" => sub,
+        "tif" => "tiff",
+        "" => return String::new(),
+        _ if prefixed => return lower,
+        _ => return String::new(),
+    };
+    format!("image/{known}")
+}
+
+/// Type MIME rangé, deviné d'après `head` (premiers octets de l'image) s'il manque.
+pub(crate) fn resolved_mime(mime: &str, head: &[u8]) -> String {
+    let mime = clean_mime(mime);
+    if mime.is_empty() { sniff_mime(head).unwrap_or_default().to_string() } else { mime }
+}
+
 /// Valeurs ReplayGain converties : gains en dB, crêtes en amplitude linéaire.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -311,6 +356,11 @@ impl Tags {
 
     pub fn remove(&mut self, key: &TagKey) {
         self.items.retain(|item| &item.key != key);
+    }
+
+    /// Retire les notes `POPM` lues : l'écriture recopie les frames d'origine.
+    pub(crate) fn remove_popm(&mut self) {
+        self.items.retain(|item| !matches!(&item.key, TagKey::Native(name) if name.starts_with(POPM_PREFIX)));
     }
 
     /// Complète avec les champs et images d'un tag de moindre priorité.
@@ -394,6 +444,47 @@ impl Tags {
             album_peak: peak(TagKey::ReplayGainAlbumPeak),
         }
     }
+
+    /// Note de 0 à 1 (5 étoiles = 1), `None` sans note ou à 0. Champs lus, dans l'ordre :
+    /// `POPM` d'ID3v2, `FMPS_RATING` (0 à 1), `RATING` en Vorbis, APEv2 ou `TXXX` (sur 5,
+    /// sinon sur 100), atome MP4 `rate` (sur 100), `WM/SharedUserRating` en ASF.
+    pub fn rating(&self) -> Option<f32> {
+        let natives = || {
+            self.items.iter().filter_map(|item| match &item.key {
+                TagKey::Native(name) => Some((name.as_str(), item.values.first()?.trim())),
+                _ => None,
+            })
+        };
+        let field = |wanted: &str| natives().find(|(name, _)| name.eq_ignore_ascii_case(wanted)).and_then(|(_, value)| value.replace(',', ".").parse::<f32>().ok()).filter(|value| value.is_finite() && *value > 0.0);
+        let popm = natives().filter(|(name, _)| name.starts_with(POPM_PREFIX)).find_map(|(_, value)| value.parse::<u8>().ok().filter(|&rating| rating > 0));
+        if let Some(rating) = popm {
+            return Some(nearest_stars(rating.into(), &POPM_STARS) / 5.0);
+        }
+        if let Some(fraction) = field("FMPS_RATING") {
+            return Some(fraction.min(1.0));
+        }
+        if let Some(rating) = field("RATING") {
+            return (rating <= 100.0).then(|| if rating <= 5.0 { rating / 5.0 } else { rating / 100.0 });
+        }
+        if let Some(rating) = field("rate") {
+            return Some((rating / 100.0).min(1.0));
+        }
+        field("WM/SharedUserRating").map(|rating| nearest_stars(rating.round().min(99.0) as u32, &ASF_STARS) / 5.0)
+    }
+}
+
+/// Préfixe des notes `POPM` (suivi de l'adresse du logiciel) : lues, jamais réécrites
+/// depuis le modèle (la frame d'origine est recopiée).
+pub(crate) const POPM_PREFIX: &str = "POPM:";
+
+/// Valeurs POPM de Windows Media Player (étoiles entières) et de MediaMonkey (demi-étoiles).
+const POPM_STARS: [(u32, f32); 10] = [(1, 1.0), (13, 0.5), (54, 1.5), (64, 2.0), (118, 2.5), (128, 3.0), (186, 3.5), (196, 4.0), (242, 4.5), (255, 5.0)];
+/// `WM/SharedUserRating` de Windows Media Player.
+const ASF_STARS: [(u32, f32); 5] = [(1, 1.0), (25, 2.0), (50, 3.0), (75, 4.0), (99, 5.0)];
+
+/// Étoiles de la valeur connue la plus proche (la plus haute en cas d'égalité).
+fn nearest_stars(value: u32, table: &[(u32, f32)]) -> f32 {
+    table.iter().min_by_key(|(known, stars)| (known.abs_diff(value), std::cmp::Reverse((*stars * 2.0) as u32))).map_or(0.0, |(_, stars)| *stars)
 }
 
 fn leading_number(text: &str) -> Option<u32> {

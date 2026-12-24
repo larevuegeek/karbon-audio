@@ -10,7 +10,7 @@
 
 use super::id3v2_reader::{HEADER_LEN, Id3v2Header, frame_size_v24, unsynchronise};
 use crate::tags::tag_keys::{id3v2_text_frame, id3v2_txxx_description, id3v22_to_id3v23, involvement_role};
-use crate::tags::tag_model::{TagKey, Tags};
+use crate::tags::tag_model::{TagKey, Tags, resolved_mime};
 use crate::tags::write::{Id3v2Version, picture_bytes};
 
 /// Encodage d'une frame : UTF-8 en 2.4 ; en 2.3, ISO-8859-1 si tous les textes s'y
@@ -110,21 +110,11 @@ fn numbered(tags: &Tags, number: TagKey, total: TagKey) -> Option<String> {
     }
 }
 
-/// Type MIME d'une image, deviné d'après ses octets s'il manque.
+/// Type MIME écrit : rangé, deviné d'après les octets s'il manque ou est incomplet, JPEG
+/// à défaut.
 pub(crate) fn picture_mime(mime: &str, data: &[u8]) -> String {
-    if !mime.is_empty() {
-        return mime.to_string();
-    }
-    let mime = if data.starts_with(b"\x89PNG") {
-        "image/png"
-    } else if data.starts_with(b"GIF8") {
-        "image/gif"
-    } else if data.starts_with(b"BM") {
-        "image/bmp"
-    } else {
-        "image/jpeg"
-    };
-    mime.to_string()
+    let mime = resolved_mime(mime, data);
+    if mime.is_empty() { "image/jpeg".to_string() } else { mime }
 }
 
 fn is_frame_id(id: &str) -> bool {
@@ -316,9 +306,47 @@ pub(crate) fn preserved_frames(bytes: &[u8], version: Id3v2Version) -> Vec<u8> {
         if is_managed(&id, &data, v24) {
             continue;
         }
+        // Sous-frames des chapitres : leurs tailles suivent la version du tag.
+        if matches!(id.as_str(), "CHAP" | "CTOC") && header.version != target {
+            data = converted_sub_frames(&id, &data, header.version, v24);
+        }
         out.extend(frame(&id, &data, v24));
     }
     out
+}
+
+/// `CHAP` ou `CTOC` dont les sous-frames sont réencodées pour l'autre version ; une
+/// sous-frame à drapeaux de format (compression, chiffrement…) est abandonnée.
+fn converted_sub_frames(id: &str, data: &[u8], from: u8, v24: bool) -> Vec<u8> {
+    let Some(start) = sub_frames_start(id, data) else { return data.to_vec() };
+    let mut out = data[..start].to_vec();
+    let mut rest = &data[start..];
+    while rest.len() >= 10 && rest[0] != 0 {
+        let field = &rest[4..8];
+        let size = if from == 4 && field.iter().all(|&byte| byte & 0x80 == 0) { super::synchsafe(field) } else { u32::from_be_bytes(field.try_into().unwrap()) } as usize;
+        let Some(body) = rest.get(10..10 + size) else { break };
+        let sub_id = std::str::from_utf8(&rest[..4]).unwrap_or("");
+        if rest[9] == 0 && is_frame_id(sub_id) {
+            out.extend(frame(sub_id, body, v24));
+        }
+        rest = &rest[10 + size..];
+    }
+    out
+}
+
+/// Début des sous-frames : après l'identifiant et les temps (`CHAP`), ou après la liste des
+/// enfants (`CTOC`).
+fn sub_frames_start(id: &str, data: &[u8]) -> Option<usize> {
+    let id_end = data.iter().position(|&byte| byte == 0)? + 1;
+    if id == "CHAP" {
+        return (data.len() >= id_end + 16).then_some(id_end + 16);
+    }
+    let count = *data.get(id_end + 1)?;
+    let mut position = id_end + 2;
+    for _ in 0..count {
+        position += data.get(position..)?.iter().position(|&byte| byte == 0)? + 1;
+    }
+    Some(position)
 }
 
 /// Frames du nouveau tag : celles des tags, puis celles de l'ancien que le modèle ne

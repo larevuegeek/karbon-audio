@@ -59,15 +59,69 @@ impl Default for CrossfadeSettings {
     }
 }
 
+/// Sortie gardée ouverte après un arrêt ou la fin de la file : une lecture relancée dans
+/// ce délai repart aussitôt (rouvrir un DAC USB prend 1,5 à 2,5 s). `Duration::ZERO` : fermée
+/// tout de suite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct KeepOutput {
+    /// Exclusif, DoP et DSD natif ; en DoP, la carte reçoit du silence DSD (le DAC le garde).
+    pub exclusive: Duration,
+    /// Partagé (mélangeur du système).
+    pub shared: Duration,
+}
+
+impl KeepOutput {
+    /// Fermée dès l'arrêt.
+    pub const NEVER: Self = Self { exclusive: Duration::ZERO, shared: Duration::ZERO };
+}
+
+impl Default for KeepOutput {
+    fn default() -> Self {
+        Self { exclusive: Duration::from_secs(5), shared: Duration::from_secs(30) }
+    }
+}
+
+/// DSD multicanal (zone multicanal d'un SACD) sur une sortie qui n'en prend que deux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum MultichannelDsd {
+    /// Converti en PCM, puis réduit en stéréo (ITU-R BS.775).
+    #[default]
+    Pcm,
+    /// Réduit en stéréo puis recodé en DSD au même débit (sigma-delta d'ordre 5) : le DAC
+    /// reste en DSD, mais ce n'est plus le flux d'origine. PCM si la sortie refuse le DSD.
+    StereoDsd,
+}
+
+/// Envoi du DSD à la sortie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DsdOutput {
+    /// Natif ou DoP, en exclusif quel que soit `OutputOptions::exclusive` ; PCM si refusé.
+    #[default]
+    Native,
+    /// Toujours converti en PCM (176,4 ou 192 kHz), sans essayer le DoP : pour un DAC qui
+    /// ne le décode pas et jouerait un souffle. La sortie suit `exclusive`.
+    Pcm,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerOptions {
     pub output: OutputOptions,
     /// Audio décodé d'avance, en secondes : absorbe une lecture lente (partage réseau,
     /// disque en veille, bloc lourd à décoder).
     pub buffer_seconds: f32,
+    /// Réserve pendant une piste DSD jouée en DSD (natif ou DoP), si elle dépasse
+    /// `buffer_seconds` : un disque ou un iCloud lent ne fait pas décrocher le DAC. Le DSD
+    /// garde ses octets bruts : 20 s font 14 Mo en DSD64, 113 Mo en DSD512.
+    pub dsd_buffer_seconds: f32,
     /// Fichiers suivants de la file lus entièrement en mémoire avant leur tour, dans ce
     /// budget (octets ; 0 : jamais). Un fichier plus grand est lu normalement.
     pub preload_bytes: u64,
+    /// Fichier d'un partage réseau lu en mémoire pendant qu'il joue (jusqu'à `preload_bytes`),
+    /// puis lâché : ses tags peuvent être réécrits, le partage peut tomber. Faux par défaut.
+    pub load_network_files: bool,
     /// Qualité du rééchantillonnage, quand il a lieu.
     pub resampler_quality: ResamplerQuality,
     /// Fréquence de sortie imposée (toutes les pistes PCM rééchantillonnées vers elle).
@@ -92,6 +146,12 @@ pub struct PlayerOptions {
     /// gardée ; la reprise rouvre la sortie et repart de là. `None` : sortie gardée ouverte
     /// pendant toute la pause, reprise instantanée.
     pub release_after_pause: Option<Duration>,
+    /// Sortie gardée après un arrêt ou la fin de la file (5 s en exclusif, 30 s en partagé).
+    pub keep_output_after_stop: KeepOutput,
+    /// DSD multicanal sur une sortie stéréo : PCM (par défaut) ou DSD stéréo recodé.
+    pub multichannel_dsd: MultichannelDsd,
+    /// DSD natif (par défaut) ou toujours converti en PCM.
+    pub dsd_output: DsdOutput,
 }
 
 impl Default for PlayerOptions {
@@ -99,7 +159,9 @@ impl Default for PlayerOptions {
         Self {
             output: OutputOptions::default(),
             buffer_seconds: 10.0,
+            dsd_buffer_seconds: 20.0,
             preload_bytes: 512 << 20,
+            load_network_files: false,
             resampler_quality: ResamplerQuality::High,
             output_rate: None,
             replay_gain: ReplayGainSettings::default(),
@@ -110,6 +172,9 @@ impl Default for PlayerOptions {
             equalizer: None,
             speed: 1.0,
             release_after_pause: None,
+            keep_output_after_stop: KeepOutput::default(),
+            multichannel_dsd: MultichannelDsd::default(),
+            dsd_output: DsdOutput::default(),
         }
     }
 }

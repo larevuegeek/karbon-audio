@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! karbon-audio --list-devices
-//! karbon-audio --play <fichier> [--device <id>] [--exclusive] [--seconds N] [--seek S] [--then <fichier>]
+//! karbon-audio --play <fichier> [--device <id>] [--exclusive] [--seconds N] [--seek S] [--then <fichier>] [--cue mm:ss:ff,…] [--next-at S] [--seek-at S:T] [--track multichannel/N] [--multichannel-dsd pcm|dsd] [--dsd-output native|pcm]
 //! karbon-audio --transcode <entrée> <sortie> [--format flac|wav|aac] [--rate N] [--bits N] [--bitrate N]
 //! karbon-audio --inspect <fichier>
 //! karbon-audio --scan <dossier>

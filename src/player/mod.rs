@@ -3,6 +3,7 @@
 mod audio_player;
 mod decode_thread;
 mod equalizer_stage;
+mod network_file;
 mod output_thread;
 mod play_queue;
 mod player_events;
@@ -17,6 +18,6 @@ pub use audio_player::{AudioPlayer, PlaybackChain, PlaybackState, PlayerEvent, P
 pub use output_thread::{OutputOpener, system_opener};
 pub use play_queue::{QueueItem, QueueItemId, QueueSnapshot, RepeatMode};
 pub use player_events::{EventSubscription, NextEvent};
-pub use player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};
+pub use player_options::{CrossfadeSettings, DsdOutput, KeepOutput, MultichannelDsd, PlayerOptions, ReplayGainMode, ReplayGainSettings};
 pub use quality_profile::QualityProfile;
 pub use track_source::SourceProvider;

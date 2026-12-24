@@ -17,7 +17,7 @@
 
 use super::mp4_ilst_reader::{children, text};
 use crate::tags::tag_keys::{id3v2_txxx_description, mp4_integer_atom, mp4_item_atom};
-use crate::tags::tag_model::{TagKey, Tags};
+use crate::tags::tag_model::{PictureKind, TagKey, Tags};
 use crate::tags::write::file_rewrite::{copy_range, patch_in_place, read_range, rewrite_atomically};
 use crate::tags::write::{WriteOptions, WriteOutcome, picture_bytes};
 use std::fs::File;
@@ -224,7 +224,10 @@ fn build_ilst(tags: &Tags, old: &[OldItem]) -> Vec<u8> {
         }
     }
     let mut covers = Vec::new();
-    for picture in &tags.pictures {
+    // La pochette avant d'abord (relue comme telle), puis les autres dans leur ordre.
+    let front = tags.pictures.iter().position(|picture| picture.kind == PictureKind::FrontCover);
+    let ordered = front.into_iter().chain((0..tags.pictures.len()).filter(|&index| Some(index) != front));
+    for picture in ordered.map(|index| &tags.pictures[index]) {
         let data = picture_bytes(&picture.data);
         let data_type = match crate::tags::id3::picture_mime(&picture.mime, data).as_str() {
             "image/png" => 14,

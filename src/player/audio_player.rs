@@ -24,7 +24,7 @@ use super::spsc_queue::spsc_queue;
 use crate::decoder::AudioSpec;
 use crate::dsp::EqualizerSettings;
 use crate::source::codec::AudioCodec;
-use crate::output::{HardwareFormat, OutputOptions};
+use crate::output::{HardwareFormat, OutputFallback, OutputOptions};
 use crate::tags::Tags;
 use std::io;
 use std::path::PathBuf;
@@ -52,6 +52,7 @@ pub(super) enum PlayerCommand {
     SetCrossfade(Option<CrossfadeSettings>),
     SetEqualizer(Option<EqualizerSettings>),
     SetSpeed(f32),
+    ReleaseOutput,
     Shutdown,
 }
 
@@ -126,8 +127,13 @@ pub struct PlaybackChain {
     pub decoded: AudioSpec,
     /// DSD converti en PCM à cette fréquence (la sortie ne prend pas le DSD).
     pub dsd_to_pcm: Option<u32>,
+    /// Coefficients du passe-bas (fenêtre de Blackman) de cette conversion.
+    pub dsd_filter_taps: Option<u32>,
     /// Multicanal réduit en stéréo (ITU-R BS.775).
     pub downmixed: bool,
+    /// DSD multicanal réduit en stéréo puis recodé en DSD (`MultichannelDsd::StereoDsd`) :
+    /// le DAC reçoit du DSD, mais plus le flux d'origine. Va avec `downmixed`.
+    pub dsd_remodulated: bool,
     /// Canaux envoyés quand la sortie refuse ceux du fichier : mono dupliqué, canaux
     /// ajoutés en silence (HDMI). Les échantillons ne sont pas convertis.
     pub expanded_to: Option<u16>,
@@ -135,6 +141,8 @@ pub struct PlaybackChain {
     pub resampled_from: Option<u32>,
     /// Gain ReplayGain appliqué, en dB (préampli compris).
     pub replay_gain_db: Option<f32>,
+    /// Sortie demandée non obtenue : pourquoi (périphérique occupé, DoP refusé…).
+    pub fallback: Option<OutputFallback>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +162,11 @@ pub enum PlayerEvent {
     /// Les tags du flux entendu changent (radio Ogg chaînée : nouveau morceau), au moment
     /// où on l'entend. Aussi rendus par `PlayerStatus::stream_tags`.
     TagsChanged { item: QueueItemId, path: PathBuf, tags: Tags },
+    /// La musique est revenue après un silence dû à la lecture (disque, réseau ou piste
+    /// suivante trop lents), d'au moins 300 ms. `position_seconds` : où la piste `item`
+    /// reprend ; `silence_seconds` : durée entendue du silence. En DSD, la carte a reçu
+    /// du silence DSD pendant ce temps (le DAC garde le DSD).
+    BufferUnderrun { item: QueueItemId, path: PathBuf, position_seconds: f64, silence_seconds: f64 },
 }
 
 /// Blocs au plus dans le tampon (chacun dure au moins 50 ms).
@@ -249,7 +262,7 @@ impl AudioPlayer {
     fn new_items(&self, tracks: impl IntoIterator<Item = TrackRef>) -> Vec<QueueItem> {
         tracks
             .into_iter()
-            .map(|TrackRef { path, track }| QueueItem { id: QueueItemId(self.inner.next_id.fetch_add(1, Ordering::Relaxed)), path, track })
+            .map(|TrackRef { path, track, range }| QueueItem { id: QueueItemId(self.inner.next_id.fetch_add(1, Ordering::Relaxed)), path, track, range })
             .collect()
     }
 
@@ -332,9 +345,16 @@ impl AudioPlayer {
         self.send(PlayerCommand::Seek(seconds.max(0.0)))
     }
 
-    /// Arrête la lecture ; la file est gardée.
+    /// Arrête la lecture ; la file est gardée. La sortie reste ouverte le temps de
+    /// `keep_output_after_stop`.
     pub fn stop(&self) -> io::Result<()> {
         self.send(PlayerCommand::Stop)
+    }
+
+    /// Rend la sortie au système tout de suite : gardée après un arrêt, ou ouverte pendant
+    /// une pause (la reprise la rouvre). Sans effet pendant la lecture.
+    pub fn release_output(&self) -> io::Result<()> {
+        self.send(PlayerCommand::ReleaseOutput)
     }
 
     // ----- File -----

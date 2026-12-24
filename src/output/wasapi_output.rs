@@ -8,15 +8,17 @@
 
 use super::device_capabilities::DeviceCapabilities;
 use super::audio_output::{
-    AudioOutput, HardwareFormat, HardwareSample, OutputDevice, OutputOptions, OutputState, output_unsupported,
+    AudioOutput, FallbackOutput, HardwareFormat, HardwareSample, OutputDevice, OutputFallback, OutputOptions, OutputState,
+    output_unsupported,
 };
 use super::format_candidates::{
     SampleCandidate, alternate_channel_masks, channel_mask, hardware_rate, sample_candidates,
 };
+use super::output_details::{OutputDeviceDetails, windows_bus};
 use super::period_buffer::PeriodBuffer;
 use super::wasapi_ffi::{
     AudioClient, AudioClock, Device, DeviceEnumerator, Event, MixFormat, ProAudioPriority, RenderClient,
-    STREAMFLAGS_AUTOCONVERTPCM, STREAMFLAGS_EVENTCALLBACK, STREAMFLAGS_SRC_DEFAULT_QUALITY, WaveFormat,
+    STREAMFLAGS_AUTOCONVERTPCM, STREAMFLAGS_EVENTCALLBACK, STREAMFLAGS_SRC_DEFAULT_QUALITY, WaveFormat, endpoint_enumerator,
 };
 use crate::decoder::{AudioBlock, AudioSpec, SampleFormat};
 use std::io;
@@ -42,6 +44,26 @@ pub fn list_devices() -> io::Result<Vec<OutputDevice>> {
     Ok(list)
 }
 
+pub fn list_details() -> io::Result<Vec<OutputDeviceDetails>> {
+    let enumerator = DeviceEnumerator::new()?;
+    let default_id = match enumerator.default_render_device()? {
+        Some(device) => Some(device.id()?),
+        None => None,
+    };
+    let mut list = Vec::new();
+    for device in enumerator.render_devices()? {
+        let id = device.id()?;
+        let is_default = default_id.as_deref() == Some(id.as_str());
+        let mut details = OutputDeviceDetails::new(id.clone(), device.friendly_name().unwrap_or_default(), is_default);
+        details.adapter = device.adapter_name();
+        details.bus = windows_bus(endpoint_enumerator(&id).as_deref(), device.form_factor());
+        details.max_channels = device.activate_audio_client().and_then(|client| client.mix_format()).ok().map(|mix| mix.channels);
+        details.direct_id = Some(id);
+        list.push(details);
+    }
+    Ok(list)
+}
+
 pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -> io::Result<Box<dyn AudioOutput>> {
     let enumerator = DeviceEnumerator::new()?;
     let device = match device_id {
@@ -53,6 +75,7 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
     let priority = ProAudioPriority::enable();
     let dsd = spec.format == SampleFormat::Dsd;
     let mut fallback_note = None;
+    let mut fallback = None;
     if options.exclusive || dsd {
         match open_exclusive(&device, spec, options) {
             Ok(mut output) => {
@@ -66,7 +89,10 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
                 )));
             }
             Err(error) if options.strict_exclusive && error.kind() == io::ErrorKind::Unsupported => return Err(error),
-            Err(error) => fallback_note = Some(format!("exclusif refusé : {error}")),
+            Err(error) => {
+                fallback = Some(OutputFallback::from_error(&error));
+                fallback_note = Some(format!("exclusif refusé : {error}"));
+            }
         }
     }
     let mut output = open_shared(&device, spec, options, fallback_note.clone()).map_err(|error| match &fallback_note {
@@ -74,7 +100,7 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
         None => error,
     })?;
     output.priority = priority;
-    Ok(Box::new(output))
+    Ok(FallbackOutput::wrap(Box::new(output), fallback, None))
 }
 
 /// Formats acceptés en exclusif (le pilote répond sans ouvrir de flux) et format du mixeur.

@@ -5,13 +5,20 @@
 //!         [--buffer S] [--preload-mb N] [--volume 0..1] [--rate Hz]
 //!         [--resample fast|high|veryhigh] [--replaygain track|album|smart] [--preamp dB]
 //!         [--crossfade S] [--no-anti-pop] [--eq <préréglage|fichier Equalizer APO>]
+//!         [--cue mm:ss:ff,mm:ss:ff…] (`--cue` : le fichier découpé en pistes enchaînées à ces débuts)
+//!         [--next-at S] [--seek-at S:T] (piste suivante, ou déplacement à T s, après S s de lecture)
+//!         [--track stereo/N|multichannel/N] (piste d'une image SACD)
+//!         [--multichannel-dsd pcm|dsd] (DSD multicanal sur un DAC stéréo : PCM ou DSD stéréo recodé)
+//!         [--dsd-output native|pcm] (DSD natif/DoP, ou toujours converti en PCM)
 //! Affiche le format matériel retenu, la position, et mesure le rythme de l'horloge du
 //! périphérique contre l'horloge murale (une dérive nette trahit un tampon mal alimenté).
 
+use karbon_audio::decoder::{TrackId, TrackRange};
 use karbon_audio::dsp::{EqPreset, EqualizerSettings, parse_equalizer_apo};
-use karbon_audio::output::{DeviceCapabilities, device_capabilities, list_output_devices, output_backend_name};
-use karbon_audio::player::{AudioPlayer, CrossfadeSettings, PlaybackState, PlayerEvent, PlayerOptions, ReplayGainMode};
+use karbon_audio::output::{DeviceCapabilities, device_capabilities, list_output_details, output_backend_name};
+use karbon_audio::player::{AudioPlayer, CrossfadeSettings, DsdOutput, MultichannelDsd, PlaybackChain, PlaybackState, PlayerEvent, PlayerOptions, ReplayGainMode};
 use karbon_audio::resampler::ResamplerQuality;
+use karbon_audio::library::TrackRef;
 use karbon_audio::tags::TagKey;
 use std::io;
 use std::path::PathBuf;
@@ -33,7 +40,7 @@ pub fn run_player_cli(args: &[String]) -> io::Result<bool> {
 }
 
 fn list_devices() -> io::Result<()> {
-    let devices = list_output_devices()?;
+    let devices = list_output_details()?;
     if devices.is_empty() {
         println!("Aucune sortie audio locale ({}).", output_backend_name());
         return Ok(());
@@ -42,6 +49,27 @@ fn list_devices() -> io::Result<()> {
     for (index, device) in devices.iter().enumerate() {
         let marker = if device.is_default { " (défaut)" } else { "" };
         println!("  {:>2}. {}{marker}\n      id : {}", index + 1, device.name, device.id);
+        let mut facts = Vec::new();
+        if let Some(manufacturer) = &device.manufacturer {
+            facts.push(format!("fabricant {manufacturer}"));
+        }
+        if let Some(adapter) = &device.adapter {
+            facts.push(format!("adaptateur {adapter}"));
+        }
+        if let Some(bus) = device.bus {
+            facts.push(format!("liaison {bus:?}"));
+        }
+        if let Some(channels) = device.max_channels {
+            facts.push(format!("{channels} canaux"));
+        }
+        match &device.direct_id {
+            Some(direct) if *direct != device.id => facts.push(format!("accès direct {direct}")),
+            Some(_) => {}
+            None => facts.push("pas d'accès direct".into()),
+        }
+        if !facts.is_empty() {
+            println!("      {}", facts.join(" ; "));
+        }
         match device_capabilities(Some(&device.id)) {
             Ok(capabilities) => println!("      {}", describe_capabilities(&capabilities)),
             Err(error) => println!("      capacités inconnues : {error}"),
@@ -75,10 +103,16 @@ fn describe_capabilities(capabilities: &DeviceCapabilities) -> String {
 struct PlayArguments {
     file: PathBuf,
     then: Vec<PathBuf>,
+    /// Débuts des pistes CUE dans `file`, en trames de 1/75 s.
+    cue: Vec<u64>,
+    /// Piste d'une image SACD.
+    track: Option<TrackId>,
     options: PlayerOptions,
     seconds: Option<f64>,
     seek: Option<f64>,
     pause_at: Option<f64>,
+    next_at: Option<f64>,
+    seek_at: Option<(f64, f64)>,
 }
 
 fn parse(args: &[String]) -> io::Result<PlayArguments> {
@@ -88,10 +122,14 @@ fn parse(args: &[String]) -> io::Result<PlayArguments> {
     let mut parsed = PlayArguments {
         file: PathBuf::from(file),
         then: Vec::new(),
+        cue: Vec::new(),
+        track: None,
         options: PlayerOptions::default(),
         seconds: None,
         seek: None,
         pause_at: None,
+        next_at: None,
+        seek_at: None,
     };
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| rest.next().cloned().ok_or_else(|| invalid(format!("{name} attend une valeur")));
@@ -131,11 +169,56 @@ fn parse(args: &[String]) -> io::Result<PlayArguments> {
                 }
             }
             "--pause-at" => parsed.pause_at = Some(number("--pause-at", value("--pause-at")?)?),
+            "--next-at" => parsed.next_at = Some(number("--next-at", value("--next-at")?)?),
+            "--seek-at" => {
+                let text = value("--seek-at")?;
+                let (at, to) = text.split_once(':').ok_or_else(|| invalid("--seek-at : S:T attendu".into()))?;
+                parsed.seek_at = Some((number("--seek-at", at.into())?, number("--seek-at", to.into())?));
+            }
             "--then" => parsed.then.push(PathBuf::from(value("--then")?)),
+            "--cue" => parsed.cue = value("--cue")?.split(',').map(cue_time).collect::<io::Result<_>>()?,
+            "--track" => {
+                let text = value("--track")?;
+                parsed.track = Some(text.parse().map_err(|_| invalid(format!("--track : stereo/N ou multichannel/N attendu, pas {text}")))?);
+            }
+            "--multichannel-dsd" => {
+                parsed.options.multichannel_dsd = match value("--multichannel-dsd")?.as_str() {
+                    "pcm" => MultichannelDsd::Pcm,
+                    "dsd" => MultichannelDsd::StereoDsd,
+                    other => return Err(invalid(format!("--multichannel-dsd : pcm ou dsd, pas {other}"))),
+                }
+            }
+            "--dsd-output" => {
+                parsed.options.dsd_output = match value("--dsd-output")?.as_str() {
+                    "native" => DsdOutput::Native,
+                    "pcm" => DsdOutput::Pcm,
+                    other => return Err(invalid(format!("--dsd-output : native ou pcm, pas {other}"))),
+                }
+            }
             other => return Err(invalid(format!("Option inconnue : {other}"))),
         }
     }
     Ok(parsed)
+}
+
+/// Conversions subies par la piste ; `None` : aucune.
+fn describe_chain(chain: &PlaybackChain) -> Option<String> {
+    let mut parts = Vec::new();
+    if chain.dsd_remodulated {
+        parts.push(format!("{} canaux réduits en stéréo puis recodés en DSD", chain.decoded.channels));
+    } else if chain.downmixed {
+        parts.push(format!("{} canaux réduits en stéréo", chain.decoded.channels));
+    }
+    if let Some(rate) = chain.dsd_to_pcm {
+        parts.push(format!("DSD converti en PCM {rate} Hz"));
+    }
+    if let Some(rate) = chain.resampled_from {
+        parts.push(format!("rééchantillonné depuis {rate} Hz"));
+    }
+    if let Some(fallback) = chain.fallback {
+        parts.push(format!("repli : {fallback:?}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" ; "))
 }
 
 /// `--eq` : un préréglage (`rock`, `bass_boost`…) ou un fichier Equalizer APO / AutoEQ.
@@ -158,10 +241,26 @@ fn equalizer(value: &str) -> io::Result<EqualizerSettings> {
 /// Échantillon (instant, trames jouées) pour mesurer le rythme de l'horloge matérielle.
 type ClockSample = (Instant, u64);
 
+/// `mm:ss:ff` d'une feuille CUE, en trames de 1/75 s.
+fn cue_time(text: &str) -> io::Result<u64> {
+    let parts: Vec<u64> = text.trim().split(':').map(str::parse).collect::<Result<_, _>>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("--cue : mm:ss:ff attendu, pas {text}")))?;
+    match parts[..] {
+        [minutes, seconds, frames] if seconds < 60 && frames < 75 => Ok((minutes * 60 + seconds) * 75 + frames),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("--cue : mm:ss:ff attendu, pas {text}"))),
+    }
+}
+
 fn play(args: &[String]) -> io::Result<()> {
-    let arguments = parse(args)?;
+    let mut arguments = parse(args)?;
     let player = AudioPlayer::with_options(arguments.options.clone())?;
-    player.play(&arguments.file)?;
+    if let Some(track) = arguments.track {
+        player.play_all([TrackRef::new(&arguments.file, track)], 0)?;
+    } else if arguments.cue.is_empty() {
+        player.play(&arguments.file)?;
+    } else {
+        let tracks = arguments.cue.iter().enumerate().map(|(index, &start)| TrackRef::with_range(&arguments.file, TrackRange::new(start, arguments.cue.get(index + 1).copied())));
+        player.play_all(tracks, 0)?;
+    }
     if let Some(seek) = arguments.seek {
         player.seek(seek)?;
     }
@@ -189,6 +288,9 @@ fn play(args: &[String]) -> io::Result<()> {
                 PlayerEvent::TrackStarted { path, hardware, gapless, .. } => {
                     let how = if gapless { "enchaînée sans blanc" } else { "ouverte" };
                     println!("▶ {} ({how})\n  Format matériel : {hardware}", path.display());
+                    if let Some(chain) = player.status().chain.as_ref().and_then(describe_chain) {
+                        println!("  Conversions : {chain}");
+                    }
                     if arguments.options.equalizer.is_some() {
                         // L'état est publié au premier bloc écrit.
                         std::thread::sleep(Duration::from_millis(100));
@@ -212,6 +314,9 @@ fn play(args: &[String]) -> io::Result<()> {
                     finished = true;
                 }
                 PlayerEvent::OutputLost { message } => eprintln!("⚠ Sortie perdue ({message}) : reprise"),
+                PlayerEvent::BufferUnderrun { position_seconds, silence_seconds, .. } => {
+                    eprintln!("⚠ {silence_seconds:.1} s de silence à {position_seconds:.1} s : la lecture n'a pas suivi")
+                }
                 PlayerEvent::TagsChanged { tags, .. } => {
                     let field = |key: TagKey| tags.get(&key).unwrap_or("?").to_string();
                     println!("♪ {} — {}", field(TagKey::Artist), field(TagKey::Title));
@@ -250,6 +355,16 @@ fn play(args: &[String]) -> io::Result<()> {
             last = None;
             warmup_until = Instant::now() + Duration::from_millis(500);
             continue;
+        }
+        if arguments.next_at.is_some_and(|at| started.elapsed().as_secs_f64() >= at) {
+            arguments.next_at = None;
+            println!("  ⏭ piste suivante à {:.3} s", status.position_seconds);
+            player.next()?;
+        }
+        if let Some((_, to)) = arguments.seek_at.filter(|&(at, _)| started.elapsed().as_secs_f64() >= at) {
+            arguments.seek_at = None;
+            println!("  ⇥ déplacement de {:.3} s à {to:.3} s", status.position_seconds);
+            player.seek(to)?;
         }
         if last_print.elapsed() >= Duration::from_secs(1) {
             last_print = Instant::now();

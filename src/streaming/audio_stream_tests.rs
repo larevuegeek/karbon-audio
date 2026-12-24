@@ -1,5 +1,5 @@
 use super::*;
-use crate::decoder::{DecoderOptions, SampleFormat, TrackId, open_audio_decoder, open_audio_decoder_from};
+use crate::decoder::{DecoderOptions, SampleFormat, TrackId, TrackRange, open_audio_decoder, open_audio_decoder_from};
 use crate::encoder::{WavSampleFormat, wav_header, write_wav_int};
 use crate::library::TrackRef;
 use crate::transcoder::{TranscodeContainer, TranscodeOptions, transcode_file};
@@ -149,6 +149,29 @@ fn sacd_tracks_are_transcoded() {
     let stream = open_stream(TrackRef::new(&path, TrackId::WHOLE), &original).unwrap();
     assert_eq!(stream.mime_type(), "application/x-iso9660-image");
     let _ = open_audio_decoder(&path, DecoderOptions::default()).unwrap();
+}
+
+#[test]
+fn cue_ranges_are_transcoded_alone() {
+    let directory = TempDir::new("cue");
+    let path = directory.0.join("album.wav");
+    let source = wav(&path, 44_100, 16, 44_100 * 2);
+    // Trames 75 à 120 : de 1 s à 1,6 s.
+    let track = TrackRef::with_range(&path, TrackRange::new(75, Some(120)));
+    let original = StreamOptions { format: StreamFormat::Original, ..StreamOptions::default() };
+    assert_eq!(open_stream(track.clone(), &original).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+
+    let stream = open_stream(track.clone(), &StreamOptions::default()).unwrap();
+    assert!(stream.is_transcoded(), "jamais le fichier entier");
+    assert_eq!(stream.duration_seconds(), Some(0.6));
+    let (_, planes) = decode(read_all(stream));
+    assert_eq!(planes[0], source[0][44_100..70_560]);
+    assert_eq!(planes[1], source[1][44_100..70_560]);
+
+    // Départ en cours de piste : compté depuis le début de la plage.
+    let options = StreamOptions { start_seconds: 0.5, ..StreamOptions::default() };
+    let (_, planes) = decode(read_all(open_stream(track, &options).unwrap()));
+    assert_eq!(planes[0], source[0][66_150..70_560]);
 }
 
 #[test]

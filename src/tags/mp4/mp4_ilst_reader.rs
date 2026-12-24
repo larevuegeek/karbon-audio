@@ -6,6 +6,7 @@
 //! 13 JPEG, 14 PNG, 21 entier signé, 22 non signé, 0 binaire), langue, puis la valeur.
 
 use crate::tags::tag_keys::{ID3V1_GENRES, mp4_freeform_key, mp4_item_key};
+use crate::tags::chapters::{Chapter, with_following_ends};
 use crate::tags::tag_model::{Picture, PictureData, PictureKind, TagKey, Tags};
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -98,7 +99,7 @@ pub(crate) fn read_mp4_tags(source: &mut (impl Read + Seek), start: u64, file_le
     Ok(tags)
 }
 
-/// Pochettes : une box `data` par image, notée sans être lue.
+/// Images : une box `data` par image, notée sans être lue.
 fn read_covers(source: &mut (impl Read + Seek), item: BoxHeader, tags: &mut Tags) -> io::Result<()> {
     let mut position = item.content;
     while let Some(data) = box_header(source, position, item.end)? {
@@ -115,8 +116,10 @@ fn read_covers(source: &mut (impl Read + Seek), item: BoxHeader, tags: &mut Tags
             27 => "image/bmp",
             _ => "",
         };
+        // `covr` ne dit pas le type : la première image est la pochette avant.
+        let kind = if tags.pictures.is_empty() { PictureKind::FrontCover } else { PictureKind::Other };
         tags.pictures.push(Picture {
-            kind: PictureKind::FrontCover,
+            kind,
             mime: mime.to_string(),
             description: String::new(),
             data: PictureData::Deferred { offset: data.content + 8, len: data.end - data.content - 8 },
@@ -165,6 +168,41 @@ pub(super) fn text(kind: u32, value: &[u8]) -> Option<String> {
         0 | 22 => be_int(value, false).map(|number| number.to_string()),
         _ => None,
     }
+}
+
+/// Chapitres Nero (`moov/udta/chpl`) : début en centaines de nanosecondes et titre UTF-8 ;
+/// la fin d'un chapitre est le début du suivant.
+pub(crate) fn read_mp4_chapters(source: &mut (impl Read + Seek), start: u64, file_len: u64) -> io::Result<Vec<Chapter>> {
+    let Some(moov) = find_child(source, start, file_len, b"moov")? else { return Ok(Vec::new()) };
+    let Some(udta) = find_child(source, moov.content, moov.end, b"udta")? else { return Ok(Vec::new()) };
+    let Some(chpl) = find_child(source, udta.content, udta.end, b"chpl")? else { return Ok(Vec::new()) };
+    if chpl.end - chpl.content > MAX_ITEM {
+        return Ok(Vec::new());
+    }
+    let mut payload = vec![0u8; (chpl.end - chpl.content) as usize];
+    source.seek(SeekFrom::Start(chpl.content))?;
+    source.read_exact(&mut payload)?;
+    Ok(with_following_ends(parse_chpl(&payload)))
+}
+
+/// Version et drapeaux, 4 octets réservés en version 1 (comme le lit FFmpeg), nombre de
+/// chapitres, puis pour chacun début sur 64 bits, longueur du titre et titre.
+fn parse_chpl(payload: &[u8]) -> Vec<Chapter> {
+    let mut chapters = Vec::new();
+    let Some(&version) = payload.first() else { return chapters };
+    let mut position = if version == 0 { 4 } else { 8 };
+    let Some(&count) = payload.get(position) else { return chapters };
+    position += 1;
+    for _ in 0..count {
+        let Some(head) = payload.get(position..position + 9) else { break };
+        let start = u64::from_be_bytes(head[..8].try_into().unwrap());
+        let title_len = usize::from(head[8]);
+        let Some(title) = payload.get(position + 9..position + 9 + title_len) else { break };
+        position += 9 + title_len;
+        let title = String::from_utf8_lossy(title).trim().to_string();
+        chapters.push(Chapter { start_seconds: start as f64 / 10_000_000.0, end_seconds: None, title: (!title.is_empty()).then_some(title), url: None });
+    }
+    chapters
 }
 
 /// Un atome de l'`ilst` (hors pochettes).

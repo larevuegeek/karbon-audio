@@ -530,3 +530,49 @@ fn sacd_album_and_track_text() {
     let multichannel = read_track_tags_from(Cursor::new(image.clone()), TrackId { area: TrackArea::Multichannel, number: 1 });
     assert_eq!(multichannel.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
+
+fn popm(email: &str, rating: u8) -> Vec<u8> {
+    let mut body = email.as_bytes().to_vec();
+    body.extend_from_slice(&[0, rating, 0, 0, 0, 3]);
+    let mut frame = b"POPM".to_vec();
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend(body);
+    frame
+}
+
+#[test]
+fn popm_is_read_with_the_windows_media_player_scale() {
+    let tag = id3v2_tag(&[popm("Windows Media Player 9 Series", 128)]);
+    let tags = read_tags_from(Cursor::new(tag)).unwrap();
+    assert_eq!(tags.get(&TagKey::Native("POPM:Windows Media Player 9 Series".into())), Some("128"));
+    assert_eq!(tags.rating(), Some(0.6), "128 : 3 étoiles");
+    for (value, stars) in [(1u8, 1.0f32), (13, 0.5), (64, 2.0), (196, 4.0), (242, 4.5), (255, 5.0), (100, 2.5)] {
+        let tags = read_tags_from(Cursor::new(id3v2_tag(&[popm("x", value)]))).unwrap();
+        assert_eq!(tags.rating(), Some(stars / 5.0), "POPM {value}");
+    }
+    // Note 0 : aucune note.
+    let tags = read_tags_from(Cursor::new(id3v2_tag(&[popm("x", 0)]))).unwrap();
+    assert_eq!(tags.rating(), None);
+    assert!(tags.items().is_empty());
+}
+
+#[test]
+fn ratings_of_the_other_formats() {
+    let rating = |name: &str, value: &str| {
+        let mut tags = Tags::default();
+        tags.set(TagKey::Native(name.into()), value);
+        tags.rating()
+    };
+    assert_eq!(rating("FMPS_RATING", "0.8"), Some(0.8));
+    assert_eq!(rating("FMPS_Rating", "0,5"), Some(0.5));
+    assert_eq!(rating("RATING", "4"), Some(0.8));
+    assert_eq!(rating("RATING", "4.5"), Some(0.9));
+    assert_eq!(rating("RATING", "60"), Some(0.6));
+    assert_eq!(rating("RATING", "0"), None);
+    assert_eq!(rating("RATING", "500"), None);
+    assert_eq!(rating("rate", "80"), Some(0.8));
+    assert_eq!(rating("WM/SharedUserRating", "25"), Some(0.4));
+    assert_eq!(rating("WM/SharedUserRating", "99"), Some(1.0));
+    assert_eq!(Tags::default().rating(), None);
+}

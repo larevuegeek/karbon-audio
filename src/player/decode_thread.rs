@@ -14,7 +14,7 @@
 
 use super::play_queue::{QueueItem, QueueItemId, SharedQueue, lock};
 use super::player_events::EventHub;
-use super::player_options::{CrossfadeSettings, PlayerOptions, ReplayGainMode, ReplayGainSettings};
+use super::player_options::{CrossfadeSettings, DsdOutput, PlayerOptions, ReplayGainMode, ReplayGainSettings};
 use super::sample_chunk::{ChunkKind, SampleChunk};
 use super::spsc_queue::{Consumer, Producer};
 use super::track_source::{OutputPlan, PreparedTrack, SourceProvider, TrackSource, prepare_track, replay_gain_db};
@@ -202,8 +202,11 @@ impl DecodeThread {
         }
     }
 
+    /// Réserve visée ; plus longue pendant une piste jouée en DSD.
     fn target_micros(&self) -> u64 {
-        (f64::from(self.options.buffer_seconds.max(0.2)) * 1e6) as u64
+        let dsd = self.current.as_ref().is_some_and(|active| active.source.info.spec.format == SampleFormat::Dsd);
+        let seconds = if dsd { self.options.buffer_seconds.max(self.options.dsd_buffer_seconds) } else { self.options.buffer_seconds };
+        (f64::from(seconds.max(0.2)) * 1e6) as u64
     }
 
     fn error(&self, item: QueueItemId, path: &std::path::Path, error: &io::Error) {
@@ -282,6 +285,16 @@ impl DecodeThread {
         Ok(())
     }
 
+    /// Publie la boîte d'envoi tant que la file a de la place, sans attendre.
+    fn send_outbox(&mut self) {
+        while let Some(chunk) = self.outbox.pop_front() {
+            if let Err(chunk) = self.push(chunk) {
+                self.outbox.push_front(chunk);
+                break;
+            }
+        }
+    }
+
     fn send_queue_end(&mut self) {
         let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
         chunk.kind = ChunkKind::QueueEnd;
@@ -339,11 +352,19 @@ impl DecodeThread {
                     self.error(active.item, &active.source.info.path, error);
                 }
                 chunk.end_of_track = true;
-                self.chunk = Some(chunk);
                 self.current_preloaded = 0;
                 match self.fade.take() {
-                    Some(fade) => self.finish_fade(fade),
-                    None => self.after(&active),
+                    Some(fade) => {
+                        self.chunk = Some(chunk);
+                        self.finish_fade(fade);
+                    }
+                    None => {
+                        // La fin de la piste part avant d'ouvrir la suivante, qui peut tarder :
+                        // le silence éventuel tombe entre les deux, pas avant la fin.
+                        self.outbox.push_back(chunk);
+                        self.send_outbox();
+                        self.after(&active);
+                    }
                 }
                 if result.is_ok() {
                     self.retire(active);
@@ -352,11 +373,16 @@ impl DecodeThread {
         }
     }
 
+    /// Taille au-delà de laquelle un fichier du réseau est lu sans passer en mémoire.
+    fn network_budget(&self) -> u64 {
+        if self.options.load_network_files { self.options.preload_bytes } else { 0 }
+    }
+
     /// Rouvre la piste après une erreur de lecture, à la trame où elle s'était arrêtée.
     fn reopen(&self, active: &mut Active) -> io::Result<()> {
         let entry = lock(&self.queue).items.iter().find(|entry| entry.id == active.item).cloned();
         let entry = entry.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Entrée retirée de la file"))?;
-        let prepared = prepare_track(&entry.path, entry.track, 0, self.sources.as_ref())?;
+        let prepared = prepare_track(&entry.path, entry.track, entry.range, 0, self.network_budget(), self.sources.as_ref())?;
         active.source.reopen(prepared)
     }
 
@@ -432,10 +458,13 @@ impl DecodeThread {
 
     /// Piste préparée d'avance si c'est bien celle-là, sinon ouverte maintenant.
     fn take_prepared(&mut self, item: &QueueItem) -> io::Result<PreparedTrack> {
-        match self.pending.take() {
-            Some(pending) if pending.item == *item => pending.handle.join().unwrap_or_else(|_| Err(io::Error::other("Préparation interrompue"))),
-            _ => prepare_track(&item.path, item.track, 0, self.sources.as_ref()),
+        if let Some(pending) = self.pending.take().filter(|pending| pending.item == *item)
+            && let Ok(Ok(prepared)) = pending.handle.join()
+        {
+            return Ok(prepared);
         }
+        // Échec d'il y a peut-être plusieurs minutes (NAS endormi) : nouvel essai.
+        prepare_track(&item.path, item.track, item.range, 0, self.network_budget(), self.sources.as_ref())
     }
 
     /// Crée la source d'une piste préparée et la rend courante.
@@ -460,12 +489,17 @@ impl DecodeThread {
         let album = prepared.tags.get(&TagKey::Album).map(str::to_string);
         let album_gain = self.album_gain(album.as_deref(), previous_album);
         let gain = (self.options.replay_gain.mode != ReplayGainMode::Off).then(|| replay_gain_db(&prepared.tags, album_gain, &self.options.replay_gain)).flatten();
-        let plan = self.plans.iter().find(|(spec, _)| *spec == source_spec).map(|(_, plan)| *plan).unwrap_or_default();
-        let pcm = source_spec.format != SampleFormat::Dsd;
+        let mut plan = self.plans.iter().find(|(spec, _)| *spec == source_spec).map(|(_, plan)| *plan).unwrap_or_default();
+        // DSD demandé en PCM : converti d'office, la sortie ne voit jamais de DSD.
+        let dsd_to_pcm = source_spec.format == SampleFormat::Dsd && self.options.dsd_output == DsdOutput::Pcm;
+        let pcm = source_spec.format != SampleFormat::Dsd || dsd_to_pcm;
         let crossfade = self.options.crossfade.is_some() && pcm;
         // Fondu ou sortie partagée ouverte au débit du flux : la piste suit ce débit.
         let shared = self.stream_rate.is_some_and(|rate| rate == self.ring.shared_rate.load(Ordering::Relaxed));
         let fixed_rate = self.options.output_rate.or(if crossfade || (shared && pcm) { self.stream_rate } else { None });
+        if dsd_to_pcm && plan.dsd_pcm_rate.or(fixed_rate).is_none() {
+            plan.dsd_pcm_rate = Some(if source_spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 });
+        }
         let instance = self.next_instance;
         self.next_instance += 1;
         self.current_preloaded = prepared.preloaded;
@@ -515,11 +549,11 @@ impl DecodeThread {
             return;
         }
         let budget = self.options.preload_bytes.saturating_sub(self.current_preloaded);
-        let (path, track) = (next.path.clone(), next.track);
-        let sources = self.sources.clone();
+        let (path, track, range) = (next.path.clone(), next.track, next.range);
+        let (network_budget, sources) = (self.network_budget(), self.sources.clone());
         self.pending = std::thread::Builder::new()
             .name("karbon-audio-preload".into())
-            .spawn(move || prepare_track(&path, track, budget, sources.as_ref()))
+            .spawn(move || prepare_track(&path, track, range, budget, network_budget, sources.as_ref()))
             .ok()
             .map(|handle| Pending { item: next, handle });
     }
@@ -762,7 +796,7 @@ impl DecodeThread {
 fn retryable(active: &Active, error: &io::Error) -> bool {
     use io::ErrorKind::{InvalidData, InvalidInput, OutOfMemory, UnexpectedEof, Unsupported};
     !active.source.info.live
-        && active.source.preloaded() == 0
+        && active.source.reads_storage()
         && active.failures < RETRY_DELAYS.len()
         && !matches!(error.kind(), InvalidData | InvalidInput | OutOfMemory | UnexpectedEof | Unsupported)
 }

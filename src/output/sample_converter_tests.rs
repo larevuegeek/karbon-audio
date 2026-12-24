@@ -44,7 +44,7 @@ fn convert_float(planes: &[Vec<f32>], sample: HardwareSample) -> Vec<u8> {
 }
 
 #[test]
-fn entrelace_16_bits_sans_modification() {
+fn interleaves_16_bits_unchanged() {
     let planes = vec![vec![1, -2, 0x7FFF], vec![-32768, 0x1234, 0]];
     let out = convert_int(16, &planes, HardwareSample::S16Le);
     let samples: Vec<i16> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -52,7 +52,7 @@ fn entrelace_16_bits_sans_modification() {
 }
 
 #[test]
-fn elargit_16_bits_en_ajoutant_des_zeros() {
+fn widens_16_bits_by_appending_zeros() {
     let planes = vec![vec![0x1234, -1]];
     assert_eq!(convert_int(16, &planes, HardwareSample::S24Packed), [0x00, 0x34, 0x12, 0x00, 0xFF, 0xFF]);
     assert_eq!(convert_int(16, &planes, HardwareSample::S32Le), [0, 0, 0x34, 0x12, 0, 0, 0xFF, 0xFF]);
@@ -60,7 +60,7 @@ fn elargit_16_bits_en_ajoutant_des_zeros() {
 }
 
 #[test]
-fn convertit_24_bits_vers_chaque_conteneur() {
+fn converts_24_bits_to_every_container() {
     let planes = vec![vec![0x123456, -2, 0x7FFFFF, -0x800000]];
     assert_eq!(
         convert_int(24, &planes, HardwareSample::S24Packed),
@@ -77,14 +77,14 @@ fn convertit_24_bits_vers_chaque_conteneur() {
 }
 
 #[test]
-fn reduit_24_vers_16_bits_par_troncature() {
+fn reduces_24_to_16_bits_by_truncation() {
     let planes = vec![vec![0x123456, -1]];
     let out = convert_int(24, &planes, HardwareSample::S16Le);
     assert_eq!(out, [0x34, 0x12, 0xFF, 0xFF]);
 }
 
 #[test]
-fn profondeurs_atypiques_alignees_a_gauche() {
+fn unusual_depths_are_left_aligned() {
     assert_eq!(convert_int(8, &[vec![0x7F, -128]], HardwareSample::S16Le), [0x00, 0x7F, 0x00, 0x80]);
     assert_eq!(convert_int(12, &[vec![0x7FF]], HardwareSample::S16Le), [0xF0, 0x7F]);
     let out = convert_int(32, &[vec![i32::MIN, i32::MAX]], HardwareSample::S32Le);
@@ -92,7 +92,7 @@ fn profondeurs_atypiques_alignees_a_gauche() {
 }
 
 #[test]
-fn flottant_exact_pour_tout_entier_de_24_bits() {
+fn float_is_exact_for_every_24_bit_integer() {
     let values: Vec<i32> = (-0x800000..=0x7FFFFF).step_by(4099).chain([-0x800000, 0x7FFFFF, -1, 1]).collect();
     let out = convert_int(24, std::slice::from_ref(&values), HardwareSample::F32Le);
     for (bytes, &value) in out.chunks(4).zip(&values) {
@@ -103,7 +103,7 @@ fn flottant_exact_pour_tout_entier_de_24_bits() {
 }
 
 #[test]
-fn quantifie_les_flottants_avec_arrondi_et_saturation() {
+fn quantizes_floats_with_rounding_and_clipping() {
     let planes = vec![vec![0.5, -1.0, 1.0, 2.0, -3.0, 0.000_02]];
     let out = convert_float(&planes, HardwareSample::S16Le);
     let samples: Vec<i16> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -115,7 +115,7 @@ fn quantifie_les_flottants_avec_arrondi_et_saturation() {
 }
 
 #[test]
-fn respecte_le_decalage_et_la_place_disponible() {
+fn respects_the_offset_and_the_available_room() {
     let planes = vec![(0..10).collect::<Vec<i32>>(), (100..110).collect::<Vec<i32>>()];
     let source = spec(2, SampleFormat::Int { bits: 16 });
     let block = AudioBlock { spec: source, frames: 10, planes: AudioPlanes::Int(&planes) };
@@ -130,7 +130,7 @@ fn respecte_le_decalage_et_la_place_disponible() {
 }
 
 #[test]
-fn ordre_des_canaux_en_5_1() {
+fn channel_order_in_5_1() {
     let planes: Vec<Vec<i32>> = (0..6).map(|channel| vec![channel * 10, channel * 10 + 1]).collect();
     let out = convert_int(16, &planes, HardwareSample::S16Le);
     let samples: Vec<i16> = out.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
@@ -138,7 +138,7 @@ fn ordre_des_canaux_en_5_1() {
 }
 
 #[test]
-fn refuse_les_flux_incompatibles() {
+fn refuses_incompatible_streams() {
     let stereo = spec(2, SampleFormat::Int { bits: 16 });
     assert!(SampleConverter::new(stereo, &hardware(6, HardwareSample::S16Le)).is_err());
     let dsd = spec(2, SampleFormat::Dsd);
@@ -160,7 +160,7 @@ fn refuse_les_flux_incompatibles() {
 }
 
 #[test]
-fn silence_pcm_a_zero() {
+fn pcm_silence_is_zero() {
     let source = spec(2, SampleFormat::Int { bits: 24 });
     let mut converter = SampleConverter::new(source, &hardware(2, HardwareSample::S24Packed)).unwrap();
     let mut out = [0xAA; 12];

@@ -13,7 +13,7 @@ use super::id3::{ID3V1_LEN, parse_id3v1, read_id3v2, synchsafe};
 use super::matroska::read_matroska_tags;
 use super::mp4::read_mp4_tags;
 use super::sacd::read_sacd_tags;
-use super::tag_model::{Picture, PictureData, Tags};
+use super::tag_model::{Picture, PictureData, Tags, clean_mime, resolved_mime};
 use super::vorbis::{read_flac_tags, read_ogg_tags};
 use crate::analyser::read_audio_analysis_from;
 use crate::decoder::{TrackArea, TrackId};
@@ -29,7 +29,36 @@ pub fn read_tags(path: impl AsRef<Path>) -> io::Result<Tags> {
 /// Tags d'une source quelconque (fichier, partage réseau, mémoire), lue par fenêtres.
 pub fn read_tags_from(source: impl Read + Seek) -> io::Result<Tags> {
     let mut source = CachedSource::new(source)?;
-    let source = &mut source;
+    let mut tags = read_format_tags(&mut source)?;
+    resolve_mimes(&mut source, &mut tags);
+    Ok(tags)
+}
+
+/// Types MIME des images rangés, devinés d'après leurs premiers octets s'ils manquent.
+fn resolve_mimes(source: &mut (impl Read + Seek), tags: &mut Tags) {
+    for picture in &mut tags.pictures {
+        let mime = clean_mime(&picture.mime);
+        picture.mime = if mime.is_empty() {
+            let head = match &picture.data {
+                PictureData::Loaded(bytes) => bytes.get(..16).unwrap_or(bytes).to_vec(),
+                PictureData::Deferred { offset, len } => {
+                    let mut head = vec![0u8; (*len).min(16) as usize];
+                    // Au mieux : une image hors du fichier garde un type vide.
+                    let read = source.seek(SeekFrom::Start(*offset)).and_then(|_| source.read_exact(&mut head));
+                    if read.is_err() {
+                        head.clear();
+                    }
+                    head
+                }
+            };
+            resolved_mime("", &head)
+        } else {
+            mime
+        };
+    }
+}
+
+fn read_format_tags<R: Read + Seek>(source: &mut CachedSource<R>) -> io::Result<Tags> {
     // Un fichier abîmé ou mal nommé garde ses tags d'extrémités.
     let format = match read_audio_analysis_from(&mut *source).map(|analysis| analysis.format) {
         Ok(AudioFormatResult::Detected(format) | AudioFormatResult::Candidate(format)) => format,
@@ -94,7 +123,9 @@ pub fn read_track_tags_from(source: impl Read + Seek, id: TrackId) -> io::Result
     if !crate::source::format::sacd::has_master_toc(&mut source)? {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Piste {id} absente : le fichier n'est pas une image SACD")));
     }
-    read_sacd_tags(&mut source, Some((id.area, id.number)))
+    let mut tags = read_sacd_tags(&mut source, Some((id.area, id.number)))?;
+    resolve_mimes(&mut source, &mut tags);
+    Ok(tags)
 }
 
 /// Contenu d'une image ; `source` est le fichier dont elle vient.
@@ -113,6 +144,27 @@ pub fn load_picture(source: &mut (impl Read + Seek), picture: &Picture) -> io::R
 
 /// Tags d'extrémités ; APEv2 prioritaire sur ID3v2 si `ape_first`.
 fn read_edge_tags<R: Read + Seek>(source: &mut CachedSource<R>, ape_first: bool) -> io::Result<Tags> {
+    let EdgeBlocks { id3v2, ape, id3v1 } = read_edge_blocks(source)?;
+    let order = if ape_first { [ape, id3v2, id3v1] } else { [id3v2, ape, id3v1] };
+    let mut tags = Tags::default();
+    for found in order.into_iter().flatten() {
+        if tags.is_empty() {
+            tags = found;
+        } else {
+            tags.merge_missing(found);
+        }
+    }
+    Ok(tags)
+}
+
+/// Tags d'extrémités lus bloc par bloc, sans fusion.
+pub(crate) struct EdgeBlocks {
+    pub id3v2: Option<Tags>,
+    pub ape: Option<Tags>,
+    pub id3v1: Option<Tags>,
+}
+
+pub(crate) fn read_edge_blocks<R: Read + Seek>(source: &mut CachedSource<R>) -> io::Result<EdgeBlocks> {
     let file_len = source.len();
     // ID3v2 en tête, éventuellement plusieurs à la suite.
     source.seek(SeekFrom::Start(0))?;
@@ -167,14 +219,5 @@ fn read_edge_tags<R: Read + Seek>(source: &mut CachedSource<R>, ape_first: bool)
         }
     }
 
-    let order = if ape_first { [ape, id3v2, id3v1] } else { [id3v2, ape, id3v1] };
-    let mut tags = Tags::default();
-    for found in order.into_iter().flatten() {
-        if tags.is_empty() {
-            tags = found;
-        } else {
-            tags.merge_missing(found);
-        }
-    }
-    Ok(tags)
+    Ok(EdgeBlocks { id3v2, ape, id3v1 })
 }

@@ -13,7 +13,7 @@ fn payload_of(sample: f32) -> [u8; 2] {
 }
 
 #[test]
-fn file_boucle_sans_perte() {
+fn ring_wraps_without_loss() {
     let ring = SampleRing::new(6);
     assert_eq!(ring.capacity(), 8);
     let mut next = 0.0f32;
@@ -36,7 +36,7 @@ fn file_boucle_sans_perte() {
 }
 
 #[test]
-fn file_partagee_entre_deux_threads() {
+fn ring_shared_between_two_threads() {
     let shared = RenderShared::new(2, 64);
     shared.set_consuming(true);
     let producer = {
@@ -76,7 +76,7 @@ fn file_partagee_entre_deux_threads() {
 }
 
 #[test]
-fn silence_tant_que_non_amorce_puis_musique() {
+fn silence_until_primed_then_music() {
     let shared = RenderShared::new(2, 16);
     let mut renderer = Renderer::new(Arc::clone(&shared), false);
     assert_eq!(shared.push_frames(&[0.5, -0.5, 0.25, -0.25]), 2);
@@ -92,7 +92,7 @@ fn silence_tant_que_non_amorce_puis_musique() {
 }
 
 #[test]
-fn canaux_de_sortie_en_trop_a_zero() {
+fn extra_output_channels_are_zero() {
     let shared = RenderShared::new(2, 16);
     shared.set_consuming(true);
     shared.push_frames(&[0.5, -0.5]);
@@ -103,7 +103,7 @@ fn canaux_de_sortie_en_trop_a_zero() {
 }
 
 #[test]
-fn vidage_abandonne_la_file_et_remet_le_compteur() {
+fn flush_drops_the_ring_and_resets_the_counter() {
     let shared = RenderShared::new(1, 16);
     shared.set_consuming(true);
     let mut renderer = Renderer::new(Arc::clone(&shared), false);
@@ -128,7 +128,7 @@ fn vidage_abandonne_la_file_et_remet_le_compteur() {
 }
 
 #[test]
-fn dop_marqueurs_continus_entre_musique_et_silence() {
+fn dop_markers_continue_between_music_and_silence() {
     let shared = RenderShared::new(2, 64);
     let mut renderer = Renderer::new(Arc::clone(&shared), true);
     // Musique encodée avec des marqueurs qui ne suivent pas la phase du rendu (encodeur remis à zéro).
@@ -160,7 +160,7 @@ fn dop_marqueurs_continus_entre_musique_et_silence() {
 }
 
 #[test]
-fn dop_silence_en_pause_et_apres_vidage() {
+fn dop_silence_when_paused_and_after_flush() {
     let shared = RenderShared::new(1, 16);
     let mut renderer = Renderer::new(Arc::clone(&shared), true);
     shared.push_frames(&[dop_word_f32(DOP_MARKER_FIRST, 1, 2); 8]);

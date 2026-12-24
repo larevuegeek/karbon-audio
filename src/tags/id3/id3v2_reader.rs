@@ -3,7 +3,7 @@
 //! identifiants, rôles et images. Les frames compressées ou chiffrées sont ignorées.
 
 use super::super::tag_keys::{ID3V1_GENRES, id3v2_frame_key, id3v2_txxx_key, id3v22_to_id3v23, involvement_key};
-use super::super::tag_model::{Picture, PictureData, PictureKind, TagKey, Tags};
+use super::super::tag_model::{POPM_PREFIX, Picture, PictureData, PictureKind, TagKey, Tags, clean_mime};
 use std::io::{self, Read, Seek, SeekFrom};
 
 pub(crate) const HEADER_LEN: usize = 10;
@@ -28,7 +28,7 @@ pub(super) fn unsynchronise(data: &[u8]) -> Vec<u8> {
 
 /// Texte selon l'encodage ID3 (0 : ISO-8859-1, 1 : UTF-16 avec BOM, 2 : UTF-16BE,
 /// 3 : UTF-8).
-fn decode(encoding: u8, bytes: &[u8]) -> String {
+pub(super) fn decode(encoding: u8, bytes: &[u8]) -> String {
     match encoding {
         1 | 2 => {
             let (mut big_endian, mut body) = (encoding == 2, bytes);
@@ -74,7 +74,7 @@ fn split_terminated(encoding: u8, bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Premier texte terminé et le reste.
-fn take_terminated(encoding: u8, bytes: &[u8]) -> (String, &[u8]) {
+pub(super) fn take_terminated(encoding: u8, bytes: &[u8]) -> (String, &[u8]) {
     if matches!(encoding, 1 | 2) {
         let mut i = 0;
         while i + 1 < bytes.len() {
@@ -93,7 +93,7 @@ fn take_terminated(encoding: u8, bytes: &[u8]) -> (String, &[u8]) {
 }
 
 /// Valeurs d'une frame texte (séparées par des octets nuls en 2.4), sans les vides finales.
-fn text_values(data: &[u8]) -> (u8, Vec<String>) {
+pub(super) fn text_values(data: &[u8]) -> (u8, Vec<String>) {
     let Some((&encoding, body)) = data.split_first() else { return (0, Vec::new()) };
     let mut values: Vec<String> = split_terminated(encoding, body).into_iter().map(|part| decode(encoding, part)).collect();
     while values.last().is_some_and(String::is_empty) {
@@ -150,15 +150,25 @@ fn add_numbered(tags: &mut Tags, number: TagKey, total: TagKey, value: &str) {
     }
 }
 
-fn picture_mime(format: &str) -> String {
-    match format.to_ascii_uppercase().as_str() {
-        "JPG" => "image/jpeg".to_string(),
-        "PNG" => "image/png".to_string(),
-        "GIF" => "image/gif".to_string(),
-        "BMP" => "image/bmp".to_string(),
-        other if other.contains('/') => format.to_string(),
-        _ => String::new(),
+/// Date complète rangée dans `TDAT` : « 2019-08-23 », « 23/08/2019 » ou « 23.08.2019 »,
+/// rendue en « AAAA-MM-JJ » ; `None` pour un `TDAT` normal (JJMM).
+fn full_date(text: &str) -> Option<String> {
+    let digits = |part: &[u8], len: usize| part.len() == len && part.iter().all(u8::is_ascii_digit);
+    let year_ok = |year: &[u8]| digits(year, 4) && year[0] != b'0';
+    let bytes = text.as_bytes();
+    if bytes.len() > 5 && year_ok(&bytes[..4]) && bytes[4] == b'-' {
+        return Some(text.to_string());
     }
+    let parts: Vec<&[u8]> = bytes.split(|&byte| byte == b'/' || byte == b'.').collect();
+    if let [day, month, year] = parts.as_slice()
+        && digits(day, 2)
+        && digits(month, 2)
+        && year_ok(year)
+    {
+        let text = |part: &[u8]| String::from_utf8_lossy(part).into_owned();
+        return Some(format!("{}-{}-{}", text(year), text(month), text(day)));
+    }
+    None
 }
 
 /// Champs de date d'ID3v2.3 réunis à la fin.
@@ -168,10 +178,9 @@ struct LegacyDate {
     day_month: Option<String>,
 }
 
-/// Lit un tag ID3v2 complet en mémoire (`bytes` commence à `ID3`) ; `offset` : sa position
-/// dans le fichier, pour les images lues à la demande. `None` si l'en-tête est invalide.
-pub fn parse_id3v2(bytes: &[u8], offset: u64) -> Option<Tags> {
-    let header = Id3v2Header::parse(bytes)?;
+/// Frames d'un tag en mémoire, passées à `visit`. Faux si l'en-tête est invalide.
+fn walk_bytes(bytes: &[u8], offset: u64, visit: &mut dyn FnMut(&Frame)) -> bool {
+    let Some(header) = Id3v2Header::parse(bytes) else { return false };
     let end = (HEADER_LEN + header.size).min(bytes.len());
     let owned;
     let body = if header.tag_unsync() && header.version < 4 {
@@ -181,29 +190,77 @@ pub fn parse_id3v2(bytes: &[u8], offset: u64) -> Option<Tags> {
         &bytes[HEADER_LEN..end]
     };
     let mut read = |position: usize, len: usize| body.get(position..position.checked_add(len)?).map(<[u8]>::to_vec);
-    Some(parse_body(&header, body.len(), offset + HEADER_LEN as u64, &mut read))
+    walk_body(&header, body.len(), offset + HEADER_LEN as u64, &mut read, visit);
+    true
+}
+
+/// Tags tirés des frames, une à une.
+#[derive(Default)]
+struct TagsReader {
+    tags: Tags,
+    date: LegacyDate,
+}
+
+impl TagsReader {
+    fn frame(&mut self, frame: &Frame) {
+        read_frame(&mut self.tags, &mut self.date, frame);
+    }
+
+    /// Date d'ID3v2.3 (`TYER` + `TDAT`) ajoutée si le tag n'en a pas d'autre. Un `TDAT`
+    /// qui contient une date complète (« 2019-08-23 ») la donne, année comprise.
+    fn finish(mut self) -> Tags {
+        let day_month = self.date.day_month.as_deref().map(str::trim);
+        let full = day_month.and_then(full_date).filter(|date| self.date.year.as_deref().is_none_or(|year| date.starts_with(year.trim())));
+        let value = match (full, self.date.year) {
+            (Some(date), _) => Some(date),
+            (None, Some(year)) => Some(match day_month.filter(|value| value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_digit())) {
+                Some(day_month) => format!("{year}-{}-{}", &day_month[2..], &day_month[..2]),
+                None => year,
+            }),
+            (None, None) => None,
+        };
+        if let Some(value) = value
+            && self.tags.get(&TagKey::Date).is_none()
+        {
+            self.tags.add(TagKey::Date, value);
+        }
+        self.tags
+    }
 }
 
 /// Lit un tag ID3v2 à la position courante de `source`, sans charger les images (sauf
 /// désynchronisation du tag entier, qui oblige à tout lire). `None` sans tag valide ; la
 /// source est alors laissée où elle était.
 pub fn read_id3v2(source: &mut (impl Read + Seek)) -> io::Result<Option<Tags>> {
+    let mut reader = TagsReader::default();
+    let found = walk_id3v2(source, &mut |frame| reader.frame(frame))?;
+    Ok(found.then(|| reader.finish()))
+}
+
+/// Frames brutes (identifiant 2.3, données, version) du tag ID3v2 à la position courante.
+/// Faux sans tag valide ; la source est alors laissée où elle était.
+pub(crate) fn visit_id3v2_frames(source: &mut (impl Read + Seek), visit: &mut dyn FnMut(&str, &[u8], u8)) -> io::Result<bool> {
+    walk_id3v2(source, &mut |frame| visit(frame.id, frame.data, frame.version))
+}
+
+/// Parcourt le tag ID3v2 à la position courante ; la source est laissée après lui.
+fn walk_id3v2(source: &mut (impl Read + Seek), visit: &mut dyn FnMut(&Frame)) -> io::Result<bool> {
     let offset = source.stream_position()?;
     let mut head = [0u8; HEADER_LEN];
     if read_up_to(source, &mut head)? < HEADER_LEN {
         source.seek(SeekFrom::Start(offset))?;
-        return Ok(None);
+        return Ok(false);
     }
     let Some(header) = Id3v2Header::parse(&head) else {
         source.seek(SeekFrom::Start(offset))?;
-        return Ok(None);
+        return Ok(false);
     };
     if header.tag_unsync() && header.version < 4 {
         let mut bytes = head.to_vec();
         bytes.resize(HEADER_LEN + header.size, 0);
         let read = read_up_to(source, &mut bytes[HEADER_LEN..])?;
         bytes.truncate(HEADER_LEN + read);
-        return Ok(parse_id3v2(&bytes, offset));
+        return Ok(walk_bytes(&bytes, offset, visit));
     }
     let body_offset = offset + HEADER_LEN as u64;
     let file_end = source.seek(SeekFrom::End(0))?;
@@ -222,13 +279,13 @@ pub fn read_id3v2(source: &mut (impl Read + Seek)) -> io::Result<Option<Tags>> {
             }
         }
     };
-    let tags = parse_body(&header, body_len, body_offset, &mut read);
+    walk_body(&header, body_len, body_offset, &mut read, visit);
     if let Some(error) = failed {
         return Err(error);
     }
     let footer = if header.flags & 0x10 != 0 { HEADER_LEN as u64 } else { 0 };
     source.seek(SeekFrom::Start(body_offset + header.size as u64 + footer))?;
-    Ok(Some(tags))
+    Ok(true)
 }
 
 fn read_up_to(source: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -281,16 +338,14 @@ fn is_frame_id(id: &[u8]) -> bool {
 pub(super) type BodyReader<'a> = dyn FnMut(usize, usize) -> Option<Vec<u8>> + 'a;
 
 /// Parcours des frames du corps.
-fn parse_body(header: &Id3v2Header, body_len: usize, body_offset: u64, read: &mut BodyReader) -> Tags {
+fn walk_body(header: &Id3v2Header, body_len: usize, body_offset: u64, read: &mut BodyReader, visit: &mut dyn FnMut(&Frame)) {
     let version = header.version;
     let contiguous = !(header.tag_unsync() && version < 4);
     let mut position = 0usize;
     if header.flags & 0x40 != 0 && version >= 3 {
-        let Some(ext) = read(0, 4) else { return Tags::default() };
+        let Some(ext) = read(0, 4) else { return };
         position = if version == 3 { 4 + u32::from_be_bytes(ext[..4].try_into().unwrap()) as usize } else { synchsafe(&ext) as usize };
     }
-    let mut tags = Tags::default();
-    let mut date = LegacyDate::default();
     let (id_len, header_len) = if version == 2 { (3, 6) } else { (4, 10) };
     while position + header_len <= body_len {
         let Some(frame_header) = read(position, header_len) else { break };
@@ -344,18 +399,8 @@ fn parse_body(header: &Id3v2Header, body_len: usize, body_offset: u64, read: &mu
         let data_offset = body_offset + (data_start + skip) as u64;
         let full_len = if picture { full_len } else { data.len() };
         let frame = Frame { id: &id, data: &data, full_len, offset: data_offset, contiguous: contiguous && !unsync, version };
-        read_frame(&mut tags, &mut date, &frame);
+        visit(&frame);
     }
-    if let Some(year) = date.year {
-        let value = match date.day_month.filter(|value| value.len() == 4) {
-            Some(day_month) => format!("{year}-{}-{}", &day_month[2..], &day_month[..2]),
-            None => year,
-        };
-        if tags.get(&TagKey::Date).is_none() {
-            tags.add(TagKey::Date, value);
-        }
-    }
-    tags
 }
 
 /// Taille d'une frame 2.4 : synchsafe en principe, mais certains logiciels (anciens iTunes)
@@ -421,6 +466,14 @@ fn read_frame(tags: &mut Tags, date: &mut LegacyDate, frame: &Frame) {
                 tags.add(key, text);
             }
         }
+        // Note : adresse du logiciel, note de 0 à 255 (0 : aucune), compteur ignoré.
+        "POPM" => {
+            let Some(end) = data.iter().position(|&byte| byte == 0) else { return };
+            if let Some(&rating) = data.get(end + 1).filter(|&&rating| rating > 0) {
+                let email = decode(0, &data[..end]);
+                tags.add(TagKey::Native(format!("{POPM_PREFIX}{email}")), rating.to_string());
+            }
+        }
         "UFID" => {
             let Some(end) = data.iter().position(|&byte| byte == 0) else { return };
             if &data[..end] == b"http://musicbrainz.org" {
@@ -431,10 +484,10 @@ fn read_frame(tags: &mut Tags, date: &mut LegacyDate, frame: &Frame) {
             let Some((&encoding, body)) = data.split_first() else { return };
             let (mime, rest) = if version == 2 {
                 let (format, rest) = body.split_at(body.len().min(3));
-                (picture_mime(&String::from_utf8_lossy(format)), rest)
+                (clean_mime(&String::from_utf8_lossy(format)), rest)
             } else {
                 let end = body.iter().position(|&byte| byte == 0).unwrap_or(body.len());
-                (picture_mime(&String::from_utf8_lossy(&body[..end])), body.get(end + 1..).unwrap_or(&[]))
+                (clean_mime(&String::from_utf8_lossy(&body[..end])), body.get(end + 1..).unwrap_or(&[]))
             };
             let Some((&kind, rest)) = rest.split_first() else { return };
             let (description, image) = take_terminated(encoding, rest);

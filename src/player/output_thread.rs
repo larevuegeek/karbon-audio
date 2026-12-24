@@ -14,19 +14,25 @@
 //!   (DoP) ait été joué avant de vider la carte ; en pause, la carte reçoit du silence
 //!   (0x69 en DoP : le DAC garde le DSD) ; au démarrage d'un flux DoP, un silence d'amorce
 //!   laisse le DAC reconnaître le DSD. Les silences ne comptent pas dans la position.
+//! - DSD : tampon vide (disque lent, piste suivante longue à ouvrir), la carte reçoit du
+//!   silence DSD au lieu de rien, et un saut ou un déplacement ne coupe pas le flux : le DAC
+//!   ne décroche jamais. Un silence dû à la lecture est signalé (`BufferUnderrun`).
+//! - Après un arrêt ou la fin de la file, la sortie reste ouverte le temps de
+//!   `keep_output_after_stop` (en DoP, avec du silence DSD) : une lecture relancée repart
+//!   aussitôt, sans rouvrir le DAC.
 
-use super::audio_player::{PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus, clamp_speed};
+use super::audio_player::{PlaybackChain, PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus, clamp_speed};
 use super::decode_thread::{DecodeCommand, RingState};
 use super::equalizer_stage::EqualizerStage;
 use super::play_queue::{QueueItemId, SharedQueue, lock};
 use super::player_events::EventHub;
-use super::player_options::PlayerOptions;
+use super::player_options::{KeepOutput, MultichannelDsd, PlayerOptions};
 use super::sample_chunk::{ChunkData, ChunkKind, SampleChunk, TrackInfo};
 use super::spsc_queue::{Consumer, Producer};
 use super::track_source::OutputPlan;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::dsp::TimeStretcher;
-use crate::output::{AudioOutput, HardwareFormat, OutputOptions, OutputState, open_audio_output};
+use crate::output::{AudioOutput, HardwareFormat, OutputFallback, OutputOptions, OutputState, open_audio_output};
 use crate::tags::Tags;
 use std::collections::VecDeque;
 use std::io;
@@ -58,6 +64,11 @@ const SILENCE_MILLIS: u32 = 10;
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// En deçà, « précédente » change de piste ; au-delà, elle revient au début de la piste.
 const PREVIOUS_RESTARTS_AFTER: f64 = 3.0;
+/// DSD sur un tampon vide : la carte garde au moins ceci (ou deux périodes) d'avance en
+/// silence.
+const DSD_KEEPALIVE_MILLIS: u64 = 40;
+/// Silence dû à la lecture signalé à partir de cette durée.
+const MIN_UNDERRUN: Duration = Duration::from_millis(300);
 /// Reprises après une sortie perdue, au plus, sur cette durée ; au-delà, l'erreur remonte.
 const MAX_RECOVERIES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
@@ -88,6 +99,22 @@ struct Timeline {
 impl Timeline {
     fn new(ratio: u64) -> Self {
         Self { ratio, ..Self::default() }
+    }
+
+    /// Nouvelle lecture sur un flux qui continue (sans vidage) : ce qui est déjà écrit est
+    /// du silence, les positions restent alignées sur l'horloge de la sortie.
+    fn continuing(ratio: u64, written: u64) -> Self {
+        let gaps = if written > 0 { vec![(0, written)] } else { Vec::new() };
+        Self { ratio, written, gaps, ..Self::default() }
+    }
+
+    /// Ajoute `len` trames de silence ; collé au précédent, il l'allonge.
+    fn push_gap(&mut self, len: u64) {
+        match self.gaps.last_mut() {
+            Some((start, previous)) if *start + *previous == self.written => *previous += len,
+            _ => self.gaps.push((self.written, len)),
+        }
+        self.written += len;
     }
 
     /// Trames d'audio parmi les `written` premières trames écrites.
@@ -154,6 +181,8 @@ enum Deferred {
     /// Lecture de `item` à `frame` ; `heard` : déplacement dans la piste entendue (pas
     /// d'annonce de début).
     Start { item: QueueItemId, frame: u64, heard: bool },
+    /// Fin de la file entendue (DoP gardé : sans vider la carte).
+    Finish,
 }
 
 enum Quiesce {
@@ -162,6 +191,13 @@ enum Quiesce {
     Fading(Deferred),
     /// Le fondu est écrit ; on attend que la carte l'ait joué (en écrivant du silence).
     Draining { action: Deferred, until: u64, since: Instant },
+}
+
+/// Tampon vide alors qu'une piste joue : depuis quand, et ce que la carte avait encore à
+/// jouer à ce moment.
+struct Starved {
+    since: Instant,
+    queued: Duration,
 }
 
 /// Résultat de l'ouverture d'une sortie pour un format.
@@ -227,6 +263,13 @@ pub(super) struct OutputThread {
     paused_since: Option<Instant>,
     /// Instants des dernières reprises après une sortie perdue.
     recoveries: Vec<Instant>,
+    /// La carte n'a plus que du silence DoP (attente jouée jusqu'au bout) : la prochaine
+    /// lecture continue le flux sans le vider.
+    silent_output: bool,
+    /// Tampon vide en pleine lecture (signalé au retour de la musique).
+    starved: Option<Starved>,
+    /// Sortie gardée ouverte après un arrêt, jusqu'à cette échéance.
+    idle_until: Option<Instant>,
 }
 
 impl OutputThread {
@@ -286,6 +329,9 @@ impl OutputThread {
             resume_at: None,
             paused_since: None,
             recoveries: Vec::new(),
+            silent_output: false,
+            starved: None,
+            idle_until: None,
         }
     }
 
@@ -304,14 +350,16 @@ impl OutputThread {
 
     pub(super) fn run(mut self) {
         loop {
-            let waiting = !self.active || (self.hard_paused && matches!(self.quiesce, Quiesce::None));
+            // Sortie gardée en DoP : le silence DSD continue, il faut écrire.
+            let idle_dop = !self.active && self.idle_until.is_some() && self.is_dop();
+            let waiting = (!self.active && !idle_dop) || (self.hard_paused && matches!(self.quiesce, Quiesce::None));
             let command = if waiting {
-                match self.release_deadline() {
-                    // Pause prolongée : on attend l'ordre suivant jusqu'à l'échéance au plus.
+                match self.next_deadline() {
+                    // Pause prolongée ou sortie gardée : on attend l'ordre suivant jusqu'à l'échéance au plus.
                     Some(deadline) => match self.commands.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(command) => Some(command),
                         Err(RecvTimeoutError::Timeout) => {
-                            self.release_paused_output();
+                            self.deadline_reached();
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => Some(PlayerCommand::Shutdown),
@@ -353,6 +401,7 @@ impl OutputThread {
         match command {
             PlayerCommand::Start { item, frame } => {
                 self.active = true;
+                self.idle_until = None;
                 self.request(Deferred::Start { item, frame, heard: false })?;
             }
             PlayerCommand::QueueChanged => self.queue_changed(),
@@ -438,6 +487,13 @@ impl OutputThread {
                 });
             }
             PlayerCommand::SetSpeed(speed) => self.set_speed(speed),
+            PlayerCommand::ReleaseOutput => {
+                if !self.active {
+                    self.end_idle();
+                } else if self.paused && self.output.is_some() && matches!(self.quiesce, Quiesce::None) {
+                    self.release_paused_output();
+                }
+            }
             PlayerCommand::Shutdown => {}
         }
         Ok(())
@@ -531,6 +587,8 @@ impl OutputThread {
         }
         match &mut self.quiesce {
             Quiesce::None => {}
+            // La file s'achève : rien à mettre en pause.
+            Quiesce::Draining { action: Deferred::Finish, .. } if action == Deferred::Pause => return Ok(()),
             // Un fondu est déjà en cours : la dernière demande l'emporte.
             Quiesce::Fading(pending) | Quiesce::Draining { action: pending, .. } => {
                 *pending = action;
@@ -552,6 +610,8 @@ impl OutputThread {
 
     fn execute(&mut self, action: Deferred) -> io::Result<()> {
         self.quiesce = Quiesce::None;
+        self.starved = None;
+        let silent = std::mem::take(&mut self.silent_output);
         if action != Deferred::Pause {
             self.resume_at = None;
         }
@@ -575,18 +635,32 @@ impl OutputThread {
             Deferred::Stop => {
                 let generation = self.next_generation();
                 self.send(DecodeCommand::Stop { generation });
-                self.stop_playback();
+                let hold = self.keep_duration();
+                self.stop_playback(hold, silent);
+            }
+            Deferred::Finish => {
+                // DoP : la fin est entendue, le silence DSD continue sur la sortie gardée.
+                self.update_timeline()?;
+                self.end_segments();
+                let written = self.timeline.written;
+                self.timeline = Timeline::continuing(self.timeline.ratio.max(1), written);
+                self.idle_until = Some(Instant::now() + self.keep_duration());
+                self.end_queue();
             }
             Deferred::Start { item, frame, heard } => {
                 let generation = self.next_generation();
-                if let Some(output) = self.output.as_mut() {
+                // DoP qui ne joue plus que du silence : le flux continue pendant l'ouverture
+                // de la piste, le DAC garde le DSD.
+                let keep_stream = silent && self.output.as_ref().is_some_and(|output| output.state() == OutputState::Playing);
+                if !keep_stream && let Some(output) = self.output.as_mut() {
                     output.flush()?;
                 }
                 // Signal discontinu : la mémoire des filtres ne vaut plus.
                 self.equalizer.reset();
                 self.reset_stretch();
-                self.timeline = Timeline::new(self.timeline.ratio.max(1));
-                self.need_preroll = true;
+                let ratio = self.timeline.ratio.max(1);
+                self.timeline = if keep_stream { Timeline::continuing(ratio, self.timeline.written) } else { Timeline::new(ratio) };
+                self.need_preroll = !keep_stream;
                 self.paused = false;
                 self.hard_paused = false;
                 self.active = true;
@@ -659,6 +733,7 @@ impl OutputThread {
     fn next_generation(&mut self) -> u64 {
         self.generation += 1;
         self.keep = None;
+        self.starved = None;
         if let Some(chunk) = self.chunk.take() {
             self.recycle(chunk);
         }
@@ -716,6 +791,39 @@ impl OutputThread {
         holding.then(|| since + after)
     }
 
+    /// Prochaine échéance pendant une attente : pause prolongée, ou fin du délai de la
+    /// sortie gardée.
+    fn next_deadline(&self) -> Option<Instant> {
+        self.release_deadline().or(if self.active { None } else { self.idle_until })
+    }
+
+    fn deadline_reached(&mut self) {
+        if self.release_deadline().is_some() {
+            self.release_paused_output();
+        } else {
+            self.end_idle();
+        }
+    }
+
+    /// Fin du délai de la sortie gardée (ou rendue à la demande) : fermée.
+    fn end_idle(&mut self) {
+        self.idle_until = None;
+        if !self.active {
+            self.release_output();
+            self.timeline = Timeline::default();
+        }
+    }
+
+    /// Délai de garde de la sortie ouverte : exclusif (DoP compris) ou partagé.
+    fn keep_duration(&self) -> Duration {
+        let KeepOutput { exclusive, shared } = self.options.keep_output_after_stop;
+        match self.output.as_ref() {
+            Some(output) if output.format().exclusive || output.format().dop => exclusive,
+            Some(_) => shared,
+            None => Duration::ZERO,
+        }
+    }
+
     /// Pause prolongée : la sortie est rendue au système. La position entendue est
     /// retenue comme pour une pause sur tampon profond ; la reprise relance la lecture de
     /// là et rouvre la sortie au premier bloc. Un flux en direct repart du direct.
@@ -762,6 +870,13 @@ impl OutputThread {
 
     /// Une étape : au plus une période écrite (musique ou silence).
     fn step(&mut self) -> io::Result<()> {
+        if !self.active && matches!(self.quiesce, Quiesce::None) {
+            // Sortie gardée en DoP : silence DSD jusqu'à l'échéance ; une panne la rend.
+            if self.idle_until.is_some_and(|until| Instant::now() >= until) || self.write_silence().is_err() {
+                self.end_idle();
+            }
+            return Ok(());
+        }
         if let Quiesce::Draining { until, since, .. } = self.quiesce {
             let played = match self.output.as_ref() {
                 Some(output) => output.played_frames()?.saturating_mul(self.timeline.ratio.max(1)),
@@ -770,6 +885,7 @@ impl OutputThread {
             if (played >= until || since.elapsed() > DRAIN_TIMEOUT)
                 && let Quiesce::Draining { action, .. } = std::mem::replace(&mut self.quiesce, Quiesce::None)
             {
+                self.silent_output = played >= until && self.is_dop();
                 return self.execute(action);
             }
             return self.write_silence();
@@ -788,6 +904,10 @@ impl OutputThread {
                     self.finish_fade();
                     return Ok(());
                 }
+                self.note_starved()?;
+                if self.keeps_dsd_alive()? {
+                    return self.write_silence();
+                }
                 std::thread::park_timeout(Duration::from_millis(2));
                 return Ok(());
             };
@@ -800,6 +920,7 @@ impl OutputThread {
                 return Ok(());
             }
             if chunk.kind == ChunkKind::QueueEnd {
+                self.starved = None;
                 self.recycle(chunk);
                 return self.queue_finished();
             }
@@ -817,6 +938,7 @@ impl OutputThread {
                 self.recycle(chunk);
                 return Ok(());
             }
+            self.report_underrun(&track, chunk.start_frame);
             if let Some(tags) = &chunk.tags {
                 self.timeline.tags.push_back((self.timeline.written, track, Arc::clone(tags)));
             }
@@ -1049,9 +1171,42 @@ impl OutputThread {
             }
             done += consumed;
         }
-        self.timeline.gaps.push((self.timeline.written, done as u64));
-        self.timeline.written += done as u64;
+        self.timeline.push_gap(done as u64);
         Ok(())
+    }
+
+    /// Tampon vide pendant qu'une piste joue : retient le début du manque.
+    fn note_starved(&mut self) -> io::Result<()> {
+        if self.starved.is_some() || self.paused || self.timeline.segments.is_empty() || !matches!(self.quiesce, Quiesce::None) {
+            return Ok(());
+        }
+        let Some(output) = self.output.as_ref() else { return Ok(()) };
+        let rate = u64::from(output.format().sample_rate.max(1));
+        let queued = Duration::from_micros(output.latency_frames()?.saturating_mul(1_000_000) / rate);
+        self.starved = Some(Starved { since: Instant::now(), queued });
+        Ok(())
+    }
+
+    /// La musique revient : signale le silence entendu, s'il a assez duré.
+    fn report_underrun(&mut self, track: &TrackInfo, start_frame: u64) {
+        let Some(starved) = self.starved.take() else { return };
+        let silence = starved.since.elapsed().saturating_sub(starved.queued);
+        if silence >= MIN_UNDERRUN {
+            let position_seconds = start_frame as f64 / f64::from(track.spec.sample_rate.max(1));
+            self.emit(PlayerEvent::BufferUnderrun { item: track.item, path: track.path.clone(), position_seconds, silence_seconds: silence.as_secs_f64() });
+        }
+    }
+
+    /// Flux DSD en marche sur un tampon vide, carte presque à sec : il faut lui donner du
+    /// silence DSD, sinon le DAC repasse en PCM (coupure).
+    fn keeps_dsd_alive(&self) -> io::Result<bool> {
+        let (Some(output), Some(spec)) = (self.output.as_ref(), self.output_spec) else { return Ok(false) };
+        if spec.format != SampleFormat::Dsd || self.paused || output.state() != OutputState::Playing {
+            return Ok(false);
+        }
+        let format = output.format();
+        let floor = (2 * u64::from(format.period_frames)).max(u64::from(format.sample_rate) * DSD_KEEPALIVE_MILLIS / 1000);
+        Ok(output.latency_frames()? < floor)
     }
 
     // ----- Sortie -----
@@ -1099,11 +1254,10 @@ impl OutputThread {
             if !gapless {
                 lock(&self.queue).current = Some(track.item);
                 let hardware = self.output.as_ref().map(|output| output.format().clone());
-                if let (Some(hardware), false) = (hardware.clone(), quiet) {
-                    self.emit(PlayerEvent::TrackStarted { item: track.item, path: track.path.clone(), hardware, gapless: false });
-                }
-                let (item, path, spec, chain) = (track.item, track.path.clone(), track.spec, track.chain.clone());
+                let (item, path, spec, chain) = (track.item, track.path.clone(), track.spec, self.heard_chain(track));
                 let duration = track.duration_seconds();
+                // Statut d'abord : qui reçoit l'annonce y trouve déjà la piste.
+                let announced = hardware.clone();
                 self.publish(|status| {
                     status.state = PlaybackState::Playing;
                     status.item = Some(item);
@@ -1115,9 +1269,22 @@ impl OutputThread {
                     status.position_seconds = chunk.start_frame as f64 / f64::from(spec.sample_rate.max(1));
                     status.stream_tags = None;
                 });
+                if let (Some(hardware), false) = (announced, quiet) {
+                    self.emit(PlayerEvent::TrackStarted { item: track.item, path: track.path.clone(), hardware, gapless: false });
+                }
             }
         }
         Ok(true)
+    }
+
+    /// Chaîne de la piste ; la raison d'un repli de la sortie ouverte l'emporte (périphérique
+    /// occupé ou absent, plus précis que la conversion qu'il a imposée).
+    fn heard_chain(&self, track: &TrackInfo) -> PlaybackChain {
+        let mut chain = track.chain.clone();
+        if let Some(fallback) = self.output.as_ref().and_then(|output| output.fallback()) {
+            chain.fallback = Some(fallback);
+        }
+        chain
     }
 
     /// Ouvre la sortie ; une fréquence refusée (`Unsupported`, en exclusif strict ou par une
@@ -1129,14 +1296,18 @@ impl OutputThread {
             Ok(output) => return Ok(Opened::Ready(output)),
             Err(error) => error,
         };
-        // Multicanal refusé (DAC ou carte stéréo) : réduction en stéréo, en PCM
+        let busy = error.kind() == io::ErrorKind::ResourceBusy;
+        // Multicanal refusé (DAC ou carte stéréo) : réduction en stéréo, en PCM ou recodée en DSD
         if spec.channels > 2 {
-            return Ok(Opened::Renegotiate(OutputPlan { stereo: true, ..OutputPlan::default() }, None));
+            let fallback = Some(if busy { OutputFallback::DeviceBusy } else { OutputFallback::FormatRefused });
+            let remodulate = spec.format == SampleFormat::Dsd && self.options.multichannel_dsd == MultichannelDsd::StereoDsd;
+            return Ok(Opened::Renegotiate(OutputPlan { stereo: !remodulate, remodulate, fallback, ..OutputPlan::default() }, None));
         }
         if spec.format == SampleFormat::Dsd {
             // Ni natif ni DoP : PCM 176,4 kHz (192 kHz pour la famille 48 kHz).
             let rate = if spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 };
-            return Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), ..OutputPlan::default() }, None));
+            let fallback = Some(if busy { OutputFallback::DeviceBusy } else { OutputFallback::DopRefused });
+            return Ok(Opened::Renegotiate(OutputPlan { dsd_pcm_rate: Some(rate), fallback, ..OutputPlan::default() }, None));
         }
         if error.kind() != io::ErrorKind::Unsupported {
             return Err(error);
@@ -1153,7 +1324,8 @@ impl OutputThread {
             for channels in std::iter::once(spec.channels).chain(wider.iter().copied()) {
                 let converted = AudioSpec { sample_rate: rate, channels, format: SampleFormat::Float };
                 if let Ok(output) = (self.opener)(converted, &strict) {
-                    let plan = OutputPlan { rate: Some(rate), channels: (channels != spec.channels).then_some(channels), ..OutputPlan::default() };
+                    let channels = (channels != spec.channels).then_some(channels);
+                    let plan = OutputPlan { rate: Some(rate), channels, fallback: Some(OutputFallback::FormatRefused), ..OutputPlan::default() };
                     return Ok(Opened::Renegotiate(plan, Some((converted, output))));
                 }
             }
@@ -1171,30 +1343,61 @@ impl OutputThread {
             output.drain()?;
         }
         self.update_timeline()?;
+        self.end_segments();
+        Ok(())
+    }
+
+    /// Signale la fin des pistes encore dans la chronologie.
+    fn end_segments(&mut self) {
         while let Some(segment) = self.timeline.segments.pop_front() {
             if self.timeline.segments.front().is_none_or(|next| next.track.id != segment.track.id) {
                 self.emit(PlayerEvent::TrackEnded { item: segment.track.item, path: segment.track.path.clone() });
             }
         }
-        Ok(())
     }
 
     fn queue_finished(&mut self) -> io::Result<()> {
+        let hold = self.keep_duration();
+        let streaming = self.output.as_ref().is_some_and(|output| output.state() == OutputState::Playing);
+        if !hold.is_zero() && self.is_dop() && streaming {
+            // DoP gardé : silence jusqu'à ce que la fin soit entendue, sans vider la carte.
+            self.quiesce = Quiesce::Draining { action: Deferred::Finish, until: self.timeline.written, since: Instant::now() };
+            return Ok(());
+        }
         self.finish_audible()?;
-        self.release_output();
+        if hold.is_zero() {
+            self.release_output();
+        } else {
+            self.idle_until = Some(Instant::now() + hold);
+        }
+        self.end_queue();
+        Ok(())
+    }
+
+    /// Plus rien à jouer.
+    fn end_queue(&mut self) {
         self.active = false;
         self.paused = false;
         lock(&self.queue).current = None;
         self.emit(PlayerEvent::QueueFinished);
         self.publish(|status| status.state = PlaybackState::Idle);
-        Ok(())
     }
 
-    fn stop_playback(&mut self) {
-        if let Some(output) = self.output.as_mut() {
+    /// Arrête la lecture ; la sortie est gardée `hold` (fermée tout de suite si nul). En DoP,
+    /// une carte qui ne joue plus que du silence (`silent`) n'est pas vidée : le silence DSD
+    /// continue.
+    fn stop_playback(&mut self, hold: Duration, silent: bool) {
+        let kept = !hold.is_zero() && self.output.is_some();
+        let continuing = kept && silent && self.is_dop();
+        if !continuing && let Some(output) = self.output.as_mut() {
             let _ = output.flush();
         }
-        self.release_output();
+        let (ratio, written) = (self.timeline.ratio.max(1), self.timeline.written);
+        if kept {
+            self.idle_until = Some(Instant::now() + hold);
+        } else {
+            self.release_output();
+        }
         self.active = false;
         self.paused = false;
         self.hard_paused = false;
@@ -1202,7 +1405,11 @@ impl OutputThread {
         self.last_start = None;
         self.pending_seek = None;
         self.resume_at = None;
-        self.timeline = Timeline::default();
+        self.timeline = match (kept, continuing) {
+            (false, _) => Timeline::default(),
+            (true, false) => Timeline::new(ratio),
+            (true, true) => Timeline::continuing(ratio, written),
+        };
         self.gain = self.volume;
         self.ramp = None;
         self.equalizer.reset();
@@ -1278,7 +1485,7 @@ impl OutputThread {
         self.emit(PlayerEvent::Error { item, path, message: message.clone() });
         let generation = self.next_generation();
         self.send(DecodeCommand::Stop { generation });
-        self.stop_playback();
+        self.stop_playback(Duration::ZERO, false);
         self.publish(|status| status.last_error = Some(message));
     }
 
@@ -1305,7 +1512,7 @@ impl OutputThread {
         let rate = f64::from(segment.track.spec.sample_rate.max(1));
         let frame = self.timeline.frame_at(segment, played);
         let (position, duration) = (frame as f64 / rate, segment.track.duration_seconds());
-        let (item, path, spec, chain) = (segment.track.item, segment.track.path.clone(), segment.track.spec, segment.track.chain.clone());
+        let (item, path, spec, chain) = (segment.track.item, segment.track.path.clone(), segment.track.spec, self.heard_chain(&segment.track));
         let state = if self.paused { PlaybackState::Paused } else { PlaybackState::Playing };
         let buffered = self.ring.queued_micros.load(Ordering::Acquire) as f64 / 1e6;
         self.publish(|status| {
@@ -1374,3 +1581,7 @@ pub(super) fn candidate_rates(rate: u32) -> Vec<u32> {
     rates.retain(|&candidate| candidate != rate);
     rates
 }
+
+#[cfg(test)]
+#[path = "output_thread_tests.rs"]
+mod tests;

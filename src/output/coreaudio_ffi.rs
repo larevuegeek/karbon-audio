@@ -183,11 +183,14 @@ const HARDWARE_DEFAULT_OUTPUT: u32 = four_cc(b"dOut");
 const DEVICE_STREAMS: u32 = four_cc(b"stm#");
 const OBJECT_NAME: u32 = four_cc(b"lnam");
 const DEVICE_UID: u32 = four_cc(b"uid ");
+const OBJECT_MANUFACTURER: u32 = four_cc(b"lmak");
+const DEVICE_TRANSPORT_TYPE: u32 = four_cc(b"tran");
 const DEVICE_NOMINAL_RATE: u32 = four_cc(b"nsrt");
 /// Fréquences nominales déclarées : en scope GLOBAL (en scope Output, la liste est vide).
 const DEVICE_AVAILABLE_RATES: u32 = four_cc(b"nsr#");
 const DEVICE_HOG_MODE: u32 = four_cc(b"oink");
 const DEVICE_BUFFER_FRAME_SIZE: u32 = four_cc(b"fsiz");
+const DEVICE_BUFFER_FRAME_RANGE: u32 = four_cc(b"fsz#");
 const DEVICE_STREAM_CONFIGURATION: u32 = four_cc(b"slay");
 const DEVICE_IS_ALIVE: u32 = four_cc(b"livn");
 const STREAM_PHYSICAL_FORMAT: u32 = four_cc(b"pft ");
@@ -337,6 +340,17 @@ pub(super) fn output_devices() -> io::Result<Vec<DeviceInfo>> {
     Ok(list)
 }
 
+/// Fabricant déclaré par le pilote.
+pub(super) fn manufacturer(device: u32) -> Option<String> {
+    let name = take_cf_string(property(device, OBJECT_MANUFACTURER, SCOPE_GLOBAL, ptr::null()).ok()?);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Liaison (`'usb '`, `'hdmi'`, `'blue'`…).
+pub(super) fn transport_type(device: u32) -> Option<u32> {
+    property(device, DEVICE_TRANSPORT_TYPE, SCOPE_GLOBAL, 0u32).ok().filter(|&code| code != 0)
+}
+
 pub(super) fn default_output_device() -> io::Result<u32> {
     property(SYSTEM_OBJECT, HARDWARE_DEFAULT_OUTPUT, SCOPE_GLOBAL, 0u32)
 }
@@ -406,6 +420,12 @@ pub(super) fn output_stream_channels(device: u32) -> io::Result<Vec<u32>> {
 
 pub(super) fn buffer_frame_size(device: u32) -> io::Result<u32> {
     property(device, DEVICE_BUFFER_FRAME_SIZE, SCOPE_GLOBAL, 0u32)
+}
+
+/// Tailles de tampon acceptées par le pilote, en trames.
+pub(super) fn buffer_frame_range(device: u32) -> io::Result<(u32, u32)> {
+    let range = property(device, DEVICE_BUFFER_FRAME_RANGE, SCOPE_GLOBAL, AudioValueRange { minimum: 0.0, maximum: 0.0 })?;
+    Ok((range.minimum as u32, range.maximum as u32))
 }
 
 /// Faux si le périphérique a disparu (DAC débranché) ou ne répond plus.

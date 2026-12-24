@@ -2,6 +2,7 @@
 //! l'appareil choisi et rend une `AudioOutput` qui y dépose le son, converti en 16 bits.
 
 use super::airplay_device::AirplayDevice;
+use super::airplay_failure::AirplayFailure;
 use super::airplay_session::{DisplayRequest, FEED_FRAMES, NowPlaying, SAMPLE_RATE, Session};
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::output::{AudioOutput, HardwareFormat, HardwareSample, OutputOptions, OutputState};
@@ -19,12 +20,14 @@ const WRITE_FRAMES: usize = 4096;
 pub struct AirplayTarget {
     device: AirplayDevice,
     session: Arc<Mutex<Option<Arc<Session>>>>,
+    /// Dernière ouverture ratée.
+    failure: Arc<Mutex<Option<AirplayFailure>>>,
     outputs: Arc<AtomicU64>,
 }
 
 impl AirplayTarget {
     pub fn new(device: AirplayDevice) -> Self {
-        Self { device, session: Arc::new(Mutex::new(None)), outputs: Arc::new(AtomicU64::new(1)) }
+        Self { device, session: Arc::new(Mutex::new(None)), failure: Arc::new(Mutex::new(None)), outputs: Arc::new(AtomicU64::new(1)) }
     }
 
     pub fn device(&self) -> &AirplayDevice {
@@ -84,6 +87,16 @@ impl AirplayTarget {
         self.request_display(DisplayRequest { info: None, position_seconds });
     }
 
+    /// Pourquoi l'appareil ne joue pas ; `None` tant que la session va bien. À lire quand le
+    /// lecteur émet `PlayerEvent::Error`, pour un message dans la langue de l'application.
+    pub fn failure(&self) -> Option<AirplayFailure> {
+        let failure = *self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        failure.or_else(|| {
+            let slot = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.as_ref().filter(|session| session.feed().error.is_some()).map(|_| AirplayFailure::Lost)
+        })
+    }
+
     /// Ferme la session tout de suite (changement de sortie).
     pub fn close(&self) {
         if let Some(session) = self.session.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -107,7 +120,9 @@ impl AirplayTarget {
         if let Some(old) = slot.take() {
             old.shutdown();
         }
-        let session = Session::open(&self.device)?;
+        let opened = Session::open(&self.device);
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = opened.as_ref().err().map(AirplayFailure::of_opening);
+        let session = opened?;
         *slot = Some(Arc::clone(&session));
         Ok(session)
     }

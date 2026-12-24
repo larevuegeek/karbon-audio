@@ -6,7 +6,7 @@
 //! le multicanal est transcodé et réduit en stéréo (ITU-R BS.775), ou en mono.
 
 use crate::analyser::read_audio_analysis_from;
-use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, SampleFormat, TrackId, open_audio_track};
+use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, DecoderOptions, RangeDecoder, SampleFormat, TrackId, open_audio_track};
 use crate::encoder::aac::supported_sample_rate;
 use crate::dsp::{DownmixedDecoder, EqualizedDecoder, EqualizerSettings};
 use crate::library::TrackRef;
@@ -26,7 +26,8 @@ pub enum StreamFormat {
     /// AAC en MP4, Vorbis et Opus en Ogg) dans les limites demandées, FLAC sinon.
     #[default]
     Auto,
-    /// Le fichier tel quel, sans regarder son contenu ; refusé pour une piste d'image SACD.
+    /// Le fichier tel quel, sans regarder son contenu ; refusé pour une piste d'image SACD
+    /// ou une plage (feuille CUE).
     Original,
     Flac,
     Wav,
@@ -128,11 +129,13 @@ pub fn open_stream(track: impl Into<TrackRef>, options: &StreamOptions) -> io::R
 /// commun : `ErrorKind::Unsupported`. Plus de canaux que le client n'en accepte : réduit
 /// en stéréo (en mono pour une limite d'un canal), quel que soit le format transcodé.
 pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, client: &ClientFormats) -> io::Result<AudioStream> {
-    let TrackRef { path, track } = track.into();
+    let TrackRef { path, track, range } = track.into();
     let mut file = File::open(&path)?;
     let file_size = file.metadata()?.len();
-    if options.format == StreamFormat::Original && track != TrackId::WHOLE {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Piste d'image SACD : seul un flux transcodé peut la servir"));
+    // Une partie du fichier : jamais le fichier entier.
+    let whole = track == TrackId::WHOLE && range.is_none();
+    if options.format == StreamFormat::Original && !whole {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Piste d'image SACD ou plage d'un fichier : seul un flux transcodé peut la servir"));
     }
     let equalizer = options.equalizer.as_ref().filter(|settings| !settings.is_neutral());
     if let Some(settings) = equalizer {
@@ -145,6 +148,9 @@ pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, clie
     };
     file.seek(SeekFrom::Start(0))?;
     let mut decoder = open_audio_track(&path, track, DecoderOptions::default())?;
+    if let Some(range) = range {
+        decoder = Box::new(RangeDecoder::new(decoder, range)?);
+    }
     let spec = decoder.spec();
     let duration = |frames: Option<u64>, rate: u32| frames.filter(|_| rate > 0).map(|frames| frames as f64 / f64::from(rate));
 
@@ -153,7 +159,7 @@ pub fn open_stream_for(track: impl Into<TrackRef>, options: &StreamOptions, clie
     let original = match options.format {
         StreamFormat::Original => true,
         StreamFormat::Auto => {
-            track == TrackId::WHOLE
+            whole
                 && equalizer.is_none()
                 && options.start_seconds <= 0.0
                 && client.plays(format, analysis.codec, spec)

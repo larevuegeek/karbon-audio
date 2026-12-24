@@ -10,14 +10,16 @@
 //!   (jamais bit-perfect, pas de DoP).
 
 use super::audio_output::{
-    AudioOutput, HardwareFormat, HardwareSample, OutputDevice, OutputOptions, OutputState, output_unsupported,
+    AudioOutput, FallbackOutput, HardwareFormat, HardwareSample, OutputDevice, OutputFallback, OutputOptions, OutputState,
+    output_unsupported,
 };
 use super::coreaudio_ffi::{
     AudioQueue, DeviceInfo, IoProc, QueueFormat, available_nominal_rates, available_physical_formats,
-    buffer_frame_size, default_output_device, device_is_alive, hog_owner, nominal_rate, output_devices,
+    buffer_frame_range, buffer_frame_size, default_output_device, device_is_alive, hog_owner, manufacturer, nominal_rate, output_devices,
     output_stream_channels, output_streams, physical_format, set_nominal_rate, set_physical_format,
-    toggle_hog_mode, virtual_format,
+    toggle_hog_mode, transport_type, virtual_format,
 };
+use super::output_details::{OutputDeviceDetails, coreaudio_bus};
 use super::coreaudio_plan::{
     ExclusiveCheck, StreamDescription, bit_perfect_verdict, choose_physical_format, describe_rates, physical_accepts,
     rate_declared, same_layout, same_rate, source_bits,
@@ -44,6 +46,22 @@ pub fn list_devices() -> io::Result<Vec<OutputDevice>> {
     Ok(output_devices()?
         .into_iter()
         .map(|device| OutputDevice { is_default: Some(device.id) == default, id: device.uid, name: device.name })
+        .collect())
+}
+
+pub fn list_details() -> io::Result<Vec<OutputDeviceDetails>> {
+    let default = default_output_device().ok();
+    Ok(output_devices()?
+        .into_iter()
+        .map(|device| {
+            let mut details = OutputDeviceDetails::new(device.uid.clone(), device.name, Some(device.id) == default);
+            details.manufacturer = manufacturer(device.id);
+            details.bus = transport_type(device.id).and_then(coreaudio_bus);
+            let channels: u32 = output_stream_channels(device.id).unwrap_or_default().iter().sum();
+            details.max_channels = u16::try_from(channels).ok().filter(|&channels| channels > 0);
+            details.direct_id = Some(device.uid);
+            details
+        })
         .collect())
 }
 
@@ -75,7 +93,11 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
         ))),
         Err(error) if options.strict_exclusive && error.kind() == io::ErrorKind::Unsupported => Err(error),
         // Périphérique occupé (hog mode d'une autre application) ou autre échec : partagé.
-        Err(error) => open_shared(spec, device, options, true, Some(format!("exclusif refusé : {error}"))),
+        Err(error) => {
+            let fallback = OutputFallback::from_error(&error);
+            let output = open_shared(spec, device, options, true, Some(format!("exclusif refusé : {error}")))?;
+            Ok(FallbackOutput::wrap(output, Some(fallback), None))
+        }
     }
 }
 
@@ -101,6 +123,7 @@ pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
         capabilities.mix_bits = u8::try_from(format.bits_per_channel).ok();
         capabilities.mix_channels = u16::try_from(format.channels_per_frame).ok();
     }
+    capabilities.buffer_frames = buffer_frame_range(device.id).ok().filter(|&(low, high)| 0 < low && low <= high);
     Ok(capabilities)
 }
 

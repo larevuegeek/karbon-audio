@@ -14,14 +14,14 @@ fn dsd_block(planes: &[Vec<u8>]) -> AudioBlock<'_> {
 }
 
 #[test]
-fn frequence_porteuse_dop() {
+fn dop_carrier_rate() {
     assert_eq!(dop_pcm_rate(DSD64), 176_400);
     assert_eq!(dop_pcm_rate(DSD64 * 2), 352_800);
     assert_eq!(dop_pcm_rate(DSD64 * 4), 705_600);
 }
 
 #[test]
-fn encode_deux_octets_par_mot_avec_marqueurs_alternes() {
+fn encodes_two_bytes_per_word_with_alternating_markers() {
     let planes = vec![vec![0xA1, 0xA2, 0xA3, 0xA4], vec![0xB1, 0xB2, 0xB3, 0xB4]];
     let block = dsd_block(&planes);
     let mut encoder = DopEncoder::new(2, HardwareSample::S24Packed).unwrap();
@@ -32,7 +32,7 @@ fn encode_deux_octets_par_mot_avec_marqueurs_alternes() {
 }
 
 #[test]
-fn marqueurs_continus_d_un_bloc_a_l_autre() {
+fn markers_continue_from_one_block_to_the_next() {
     let planes = vec![vec![0x11, 0x22]];
     let block = dsd_block(&planes);
     let mut encoder = DopEncoder::new(1, HardwareSample::S24Packed).unwrap();
@@ -50,7 +50,7 @@ fn marqueurs_continus_d_un_bloc_a_l_autre() {
 }
 
 #[test]
-fn conteneurs_32_bits() {
+fn thirty_two_bit_containers() {
     let planes = vec![vec![0x12, 0x34]];
     let block = dsd_block(&planes);
     let mut out = [0; 4];
@@ -63,7 +63,7 @@ fn conteneurs_32_bits() {
 }
 
 #[test]
-fn octet_orphelin_complete_par_le_bloc_suivant() {
+fn orphan_byte_completed_by_the_next_block() {
     let first = vec![vec![0xA1, 0xA2, 0xA3], vec![0xB1, 0xB2, 0xB3]];
     let second = vec![vec![0xA4, 0xA5, 0xA6], vec![0xB4, 0xB5, 0xB6]];
     let mut encoder = DopEncoder::new(2, HardwareSample::S24Packed).unwrap();
@@ -77,7 +77,7 @@ fn octet_orphelin_complete_par_le_bloc_suivant() {
 }
 
 #[test]
-fn s_arrete_quand_la_sortie_est_pleine() {
+fn stops_when_the_output_is_full() {
     let planes = vec![vec![1, 2, 3, 4, 5, 6]];
     let block = dsd_block(&planes);
     let mut encoder = DopEncoder::new(1, HardwareSample::S24Packed).unwrap();
@@ -90,7 +90,7 @@ fn s_arrete_quand_la_sortie_est_pleine() {
 }
 
 #[test]
-fn silence_dop_garde_les_marqueurs() {
+fn dop_silence_keeps_the_markers() {
     let mut encoder = DopEncoder::new(2, HardwareSample::S24Packed).unwrap();
     let mut out = [0; 12];
     encoder.silence(&mut out);
@@ -98,7 +98,7 @@ fn silence_dop_garde_les_marqueurs() {
 }
 
 #[test]
-fn refuse_les_conteneurs_trop_etroits() {
+fn refuses_too_narrow_containers() {
     assert!(DopEncoder::new(2, HardwareSample::S16Le).is_err());
     assert!(DopEncoder::new(2, HardwareSample::F32Le).is_ok());
 }
@@ -121,7 +121,7 @@ fn random_bytes(count: usize, mut state: u32) -> Vec<u8> {
 }
 
 #[test]
-fn flottant_redonne_exactement_le_mot_24_bits() {
+fn float_gives_back_the_exact_24_bit_word() {
     // Mêmes données encodées en S24_3LE (référence) et en F32LE.
     let mut planes = vec![random_bytes(4096, 0x1234_5678), random_bytes(4096, 0x9ABC_DEF1)];
     // Extrêmes : octets nuls, pleins, motif de silence.
@@ -158,7 +158,7 @@ fn flottant_redonne_exactement_le_mot_24_bits() {
 }
 
 #[test]
-fn tous_les_mots_possibles_sont_exacts() {
+fn every_possible_word_is_exact() {
     for marker in [DOP_MARKER_FIRST, DOP_MARKER_SECOND] {
         for first in 0..=255u8 {
             for second in 0..=255u8 {
@@ -175,7 +175,7 @@ fn tous_les_mots_possibles_sont_exacts() {
 }
 
 #[test]
-fn convertisseur_complet_en_dop() {
+fn full_converter_in_dop() {
     let planes = vec![vec![0xAB, 0xCD, 0xEF, 0x01]];
     let block = dsd_block(&planes);
     let format = HardwareFormat {

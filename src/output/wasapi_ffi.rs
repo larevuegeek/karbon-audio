@@ -37,6 +37,8 @@ const E_NOTFOUND: HRESULT = 0x8007_0490_u32 as HRESULT;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32 as HRESULT;
 const STGM_READ: u32 = 0;
 const VT_LPWSTR: u16 = 31;
+const VT_UI4: u16 = 19;
+const CR_SUCCESS: u32 = 0;
 
 pub(super) const STREAMFLAGS_EVENTCALLBACK: u32 = windows_sys::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 pub(super) const STREAMFLAGS_AUTOCONVERTPCM: u32 = windows_sys::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
@@ -151,6 +153,43 @@ struct PropertyKey {
 
 const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey =
     PropertyKey { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+/// Nom de l'adaptateur (« Fosi Audio K7 », « Realtek(R) Audio »).
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PropertyKey =
+    PropertyKey { fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822), pid: 2 };
+/// Forme de la sortie : haut-parleurs, casque, HDMI…
+const PKEY_AUDIO_ENDPOINT_FORM_FACTOR: PropertyKey =
+    PropertyKey { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+/// DEVPKEY_Device_EnumeratorName (même disposition qu'une PROPERTYKEY).
+const DEVPKEY_DEVICE_ENUMERATOR_NAME: PropertyKey =
+    PropertyKey { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 24 };
+
+// Gestionnaire de configuration : nœud du périphérique derrière une sortie.
+#[link(name = "cfgmgr32")]
+unsafe extern "system" {
+    fn CM_Locate_DevNodeW(node: *mut u32, device_id: *const u16, flags: u32) -> u32;
+    fn CM_Get_Parent(parent: *mut u32, node: u32, flags: u32) -> u32;
+    fn CM_Get_DevNode_PropertyW(node: u32, key: *const PropertyKey, kind: *mut u32, buffer: *mut u8, size: *mut u32, flags: u32) -> u32;
+}
+
+/// Énumérateur du nœud parent d'une sortie : « USB », « HDAUDIO », « BTHENUM »…
+pub(super) fn endpoint_enumerator(endpoint_id: &str) -> Option<String> {
+    let instance: Vec<u16> = format!(r"SWD\MMDEVAPI\{endpoint_id}").encode_utf16().chain([0]).collect();
+    let (mut node, mut parent, mut kind) = (0u32, 0u32, 0u32);
+    let mut buffer = [0u16; 64];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY : chaîne terminée par 0 et tampons locaux dimensionnés, valides pendant les appels.
+    let found = unsafe {
+        CM_Locate_DevNodeW(&mut node, instance.as_ptr(), 0) == CR_SUCCESS
+            && CM_Get_Parent(&mut parent, node, 0) == CR_SUCCESS
+            && CM_Get_DevNode_PropertyW(parent, &DEVPKEY_DEVICE_ENUMERATOR_NAME, &mut kind, buffer.as_mut_ptr().cast(), &mut size, 0)
+                == CR_SUCCESS
+    };
+    if !found {
+        return None;
+    }
+    let end = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..end])).filter(|text| !text.is_empty())
+}
 
 /// PROPVARIANT réduit à ce qu'on lit : type, 3 mots réservés, puis la valeur
 /// (16 octets en 64 bits, 8 en 32 bits, alignée sur 8).
@@ -192,6 +231,7 @@ impl Hresult {
         };
         let kind = match self.0 {
             AUDCLNT_E_UNSUPPORTED_FORMAT => io::ErrorKind::Unsupported,
+            AUDCLNT_E_DEVICE_IN_USE => io::ErrorKind::ResourceBusy,
             E_NOTFOUND => io::ErrorKind::NotFound,
             _ => io::ErrorKind::Other,
         };
@@ -355,22 +395,44 @@ impl Device {
     }
 
     pub fn friendly_name(&self) -> io::Result<String> {
+        Ok(self.string_property(&PKEY_DEVICE_FRIENDLY_NAME)?.unwrap_or_default())
+    }
+
+    /// Nom de l'adaptateur derrière la sortie.
+    pub fn adapter_name(&self) -> Option<String> {
+        self.string_property(&PKEY_DEVICE_INTERFACE_FRIENDLY_NAME).ok().flatten().filter(|name| !name.is_empty())
+    }
+
+    /// `EndpointFormFactor` : 1 haut-parleurs, 3 casque, 9 HDMI/DisplayPort…
+    pub fn form_factor(&self) -> Option<u32> {
+        let value = self.property(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR).ok()?;
+        // SAFETY : VT_UI4 garantit un entier en tête de la valeur ; rien d'alloué.
+        (value.vt == VT_UI4).then(|| unsafe { value.value.raw[0] } as u32)
+    }
+
+    fn property(&self, key: &PropertyKey) -> io::Result<PropVariant> {
         let mut raw = ptr::null_mut();
         // SAFETY : objet vivant ; `raw` reçoit un magasin de propriétés possédé.
         let hr = unsafe { (self.vtbl().open_property_store)(self.0.0, STGM_READ, &mut raw) };
         check_io(hr, "Propriétés du périphérique")?;
         let store = ComPtr::from_out(raw, "Propriétés du périphérique")?;
         let mut value = PropVariant { vt: 0, reserved: [0; 3], value: PropVariantValue { raw: [0; 2] } };
-        // SAFETY : clé constante valide, `value` initialisé (VT_EMPTY) et assez grand.
-        let hr = unsafe { (store.vtbl::<IPropertyStoreVtbl>().get_value)(store.0, &PKEY_DEVICE_FRIENDLY_NAME, &mut value) };
-        check_io(hr, "Nom du périphérique")?;
+        // SAFETY : clé valide, `value` initialisé (VT_EMPTY) et assez grand.
+        let hr = unsafe { (store.vtbl::<IPropertyStoreVtbl>().get_value)(store.0, key, &mut value) };
+        check_io(hr, "Propriété du périphérique")?;
+        Ok(value)
+    }
+
+    /// Propriété texte ; `None` si absente. Les clés lues ici sont des chaînes ou des
+    /// entiers : un autre type n'alloue rien.
+    fn string_property(&self, key: &PropertyKey) -> io::Result<Option<String>> {
+        let value = self.property(key)?;
         if value.vt == VT_LPWSTR {
             // SAFETY : VT_LPWSTR garantit que le membre actif est une chaîne allouée par COM,
             // dont nous devenons propriétaires (libérée dans take_wide_string, comme PropVariantClear).
-            return Ok(take_wide_string(unsafe { value.value.wide }));
+            return Ok(Some(take_wide_string(unsafe { value.value.wide })));
         }
-        // Le nom convivial est toujours une chaîne ; un autre type (rien d'alloué attendu) donne un nom vide.
-        Ok(String::new())
+        Ok(None)
     }
 
     pub fn activate_audio_client(&self) -> io::Result<AudioClient> {

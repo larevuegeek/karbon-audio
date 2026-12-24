@@ -3,7 +3,7 @@
 //! y lit la navigation (suivante, précédente) ; le décodage y lit la piste à décoder après
 //! celle qu'il termine.
 
-use crate::decoder::TrackId;
+use crate::decoder::{TrackId, TrackRange};
 use crate::library::TrackRef;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,11 +20,14 @@ pub struct QueueItem {
     pub path: PathBuf,
     /// Piste du fichier : `TrackId::WHOLE`, ou piste d'une image SACD.
     pub track: TrackId,
+    /// Plage lue (piste d'une feuille CUE), `None` : toute la piste.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub range: Option<TrackRange>,
 }
 
 impl From<&QueueItem> for TrackRef {
     fn from(item: &QueueItem) -> Self {
-        Self { path: item.path.clone(), track: item.track }
+        Self { path: item.path.clone(), track: item.track, range: item.range }
     }
 }
 

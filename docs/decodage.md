@@ -23,7 +23,7 @@ fichier ─► sonde (format + codec) ─► open_audio_decoder ─► AudioDeco
   - un fichier ordinaire a une seule piste, `TrackId::WHOLE`, écrite `1` ;
   - une image SACD en a une par piste de chaque zone, écrites `stereo/3` ou `multichannel/3` ;
   - l'identifiant se convertit en texte et inversement (`to_string`, `parse`) : le serveur le conserve avec le chemin du fichier ;
-  - les feuilles CUE pourront s'y brancher plus tard.
+  - une plage, `TrackRange` en trames CUE de 1/75 s, borne un décodeur à une piste de feuille CUE : `open_audio_range(path, range, options)` ou `RangeDecoder::new(décodeur, range)`. Début à l'échantillon près, DSD coupé à l'octet, deux plages voisines bout à bout identiques au fichier (`range_decoder_tests.rs` : FLAC, DSF, AAC, et MP3, Vorbis, APE et Opus du corpus ; l'Opus rejoint le décodage linéaire à plus de 40 dB près après son préroulage).
 
 ## Formats décodés
 
@@ -101,8 +101,9 @@ Le DSD est rendu brut. DSF range les canaux par blocs de 4096 octets et met le p
 
 - **Windows, WASAPI** : mode exclusif quand le périphérique accepte le format natif (bit-perfect), sinon mode partagé en flottant avec conversion par Windows. Les interfaces COM sont déclarées à la main ; `unsafe` est confiné aux fichiers `*_ffi.rs`.
 - **Linux, ALSA** : `libasound.so.2` est chargée à l'exécution (`dlopen`). Un conteneur Docker sans son démarre et signale simplement l'absence de sortie locale. `hw:` est bit-perfect, `plughw:`/`default` convertissent.
+- **Linux, serveur son** : `libpulse.so.0` est chargée à l'exécution de la même façon (PulseAudio, ou PipeWire par pipewire-pulse) pour lister ses sorties et jouer vers l'une d'elles (`sink:…`, casque Bluetooth compris). Sans elle ou sans serveur, rien ne change. En exclusif ou en DSD, une sortie du serveur son ouvre la carte `hw:` qui est derrière.
 - **macOS, CoreAudio** (AudioQueue) : compile, jamais bit-perfect pour l'instant.
-- **DSD** : DoP (DSD over PCM) quand la sortie accepte la fréquence correspondante ; sinon conversion automatique en PCM 176,4 kHz par `DsdPcmDecoder`.
+- **DSD** : DoP (DSD over PCM) quand la sortie accepte la fréquence correspondante ; sinon conversion automatique en PCM 176,4 kHz par `DsdPcmDecoder`. DSD multicanal sur un DAC stéréo : PCM réduit en stéréo, ou avec `multichannel_dsd: StereoDsd` réduit puis recodé en DSD stéréo (`DsdStereoRemodulator`, sigma-delta d'ordre 5, non bit-perfect).
 - **Lecteur** : lecture, pause, reprise, déplacement en secondes, arrêt, file d'attente avec identifiants (pistes de SACD comprises), répétition ; enchaînement sans blanc d'un fichier de même format sans rouvrir le périphérique ; fondu enchaîné en option. Poignée partagée entre threads, événements par abonnement : voir [intégrer Karbon Audio](integration.md).
 
 ### Architecture du lecteur
@@ -126,7 +127,8 @@ rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verr
 - **DSD** : jamais modifié (ni volume, ni ReplayGain, ni égaliseur sur un flux DoP ou natif) ; converti en PCM seulement si la sortie le refuse ou si une fréquence fixe est imposée.
 - **Anti-claquement** (`anti_pop`, actif par défaut). Une pause, un déplacement ou un arrêt ne coupent pas le son net : la sortie passe par un état de mise au repos.
   - En PCM, c'est un fondu de 5 ms, avec une rampe évaluée au milieu de chaque trame : aucun échantillon n'est perdu, la reprise repart d'un fondu d'entrée.
-  - En DoP, le flux n'est jamais interrompu. Une amorce de silence DSD (`dop_preroll_ms`, 100 ms) précède la musique, le temps que le DAC verrouille le mode DSD, et la pause écrit du silence DSD (`0x69`) avec des marqueurs DoP continus.
+  - En DoP, le flux n'est jamais interrompu. Une amorce de silence DSD (`dop_preroll_ms`, 100 ms) précède la musique, le temps que le DAC verrouille le mode DSD, et la pause écrit du silence DSD (`0x69`) avec des marqueurs DoP continus. Tampon vide, saut ou déplacement : silence DSD aussi, sans vider la carte ; réserve de 20 s en DSD (`dsd_buffer_seconds`) ; un silence dû à la lecture est signalé (`BufferUnderrun`).
+  - Après l'arrêt ou la fin de la file, la sortie reste ouverte (`keep_output_after_stop` : 5 s en exclusif et DSD, 30 s en partagé), en DoP avec du silence DSD : une nouvelle lecture repart sans rouvrir le DAC. `release_output()` la rend tout de suite.
   - Ces silences sont notés dans la chronologie de la sortie, qui les retire de la position affichée.
 - **Fondu enchaîné** (désactivé par défaut ; `CrossfadeSettings`, 5 s, jamais entre deux pistes du même album).
   - La piste suivante est ouverte une seconde avant le début du fondu, puis mélangée à puissance constante (cos/sin) à partir de la trame exacte où il commence.
@@ -134,7 +136,7 @@ rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verr
   - Toutes les pistes PCM passent alors en flottant à une fréquence commune. Le DSD n'est jamais fondu.
 - **File et identifiants** : la file est partagée entre la poignée (qui la modifie et rend aussitôt les identifiants), la sortie (navigation) et le décodage (piste suivante).
   - Chaque modification fait avancer une époque : les blocs décodés d'avance pour une suite qui n'existe plus sont jetés, sauf ceux de la piste qu'on entend.
-  - `QueueItem` porte le chemin et la piste (`TrackId`) : une piste d'image SACD se joue seule, bornée à sa plage, et s'enchaîne sans blanc avec la suivante du disque.
+  - `QueueItem` porte le chemin, la piste (`TrackId`) et la plage (`TrackRange`) : une piste d'image SACD ou de feuille CUE se joue seule, bornée à sa plage, et s'enchaîne sans blanc avec la suivante du disque.
 
 Tests (`audio_player_tests.rs`, sortie simulée qui garde les échantillons et, en DoP, les octets réellement envoyés). Chacun vérifie un comportement :
 
@@ -148,6 +150,9 @@ Tests (`audio_player_tests.rs`, sortie simulée qui garde les échantillons et, 
 - fondu enchaîné : entre deux albums, pas à l'intérieur d'un album ;
 - DoP : marqueurs continus d'une piste à l'autre et pendant la pause, amorce de 100 ms, musique intacte ;
 - SACD : deux pistes d'une image enchaînées dans l'ordre demandé ;
+- feuille CUE : trois pistes d'un WAV bout à bout identiques au fichier, deux pistes d'un DSF restées en DoP, marqueurs continus ;
+- sortie gardée après l'arrêt : rendue à l'échéance, réutilisée par une nouvelle lecture, DoP ni vidé ni rouvert, rendue par `release_output()`, rouverte pour un autre format ;
+- tampon vide en DoP : disque qui cale, piste suivante lente, saut et déplacement sans vidage ; marqueurs continus, musique intacte, un seul `BufferUnderrun` ; en PCM, signalé sans rien ajouter ; pause, déplacement et départ jamais signalés ; réserve DSD ;
 - DSD refusé : converti en PCM ;
 - préchargement : la piste reste lisible même si le fichier disparaît du disque ;
 - événements : reçus par un abonné asynchrone ;

@@ -129,10 +129,11 @@ fn read_chunks(file: &mut File, flavor: Flavor, start: u64, len: u64) -> io::Res
 /// Contenu du chunk ID3 : ancien tag éventuel, et taille de corps pour tenir sur place.
 fn id3_content(tags: &Tags, old: Option<&[u8]>, options: &WriteOptions) -> (Vec<u8>, Option<Vec<u8>>) {
     let olds: Vec<Vec<u8>> = old.filter(|old| old.starts_with(b"ID3")).map(|old| vec![old.to_vec()]).unwrap_or_default();
-    let frames = id3v2_frames(tags, &olds, options.id3v2_version);
+    let version = options.id3v2_version.resolve(olds.first().map(Vec::as_slice));
+    let frames = id3v2_frames(tags, &olds, version);
     // Même taille que l'ancien chunk si le tag y tient (remplissage).
-    let same_size = old.filter(|old| old.len() >= 10 + frames.len()).map(|old| id3v2_tag(&frames, options.id3v2_version, old.len() - 10));
-    (id3v2_tag(&frames, options.id3v2_version, frames.len() + options.padding), same_size)
+    let same_size = old.filter(|old| old.len() >= 10 + frames.len()).map(|old| id3v2_tag(&frames, version, old.len() - 10));
+    (id3v2_tag(&frames, version, frames.len() + options.padding), same_size)
 }
 
 /// Texte terminé par un zéro (sous-chunks INFO, DIIN).

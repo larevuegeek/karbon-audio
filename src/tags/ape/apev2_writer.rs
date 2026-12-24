@@ -2,9 +2,10 @@
 //! `Album Artist`, `Year`, `Track` « 3/12 »…), sinon le nom canonique ; valeurs multiples
 //! séparées par un octet nul ; images en items binaires `Cover Art (…)` (nom de fichier,
 //! zéro, données). Les items binaires qui ne sont pas des images sont recopiés depuis
-//! l'ancien tag.
+//! l'ancien tag. APEv2 secondaire d'un MP3 : seuls ses items existants sont mis à jour.
 
-use super::apev2_reader::{APE_FOOTER_LEN, ApeFooter};
+use super::apev2_reader::{APE_FOOTER_LEN, ApeFooter, parse_ape_items, picture_kind};
+use crate::tags::tag_keys::text_key;
 use crate::tags::tag_model::{PictureKind, TagKey, Tags};
 use crate::tags::write::picture_bytes;
 
@@ -152,6 +153,11 @@ pub(crate) fn apev2_tag(tags: &Tags, old: Option<&[u8]>) -> Vec<u8> {
     }
     // Les petits items d'abord, comme le recommande la spécification.
     items.sort_by_key(Vec::len);
+    ape_block(&items)
+}
+
+/// En-tête, items, pied.
+fn ape_block(items: &[Vec<u8>]) -> Vec<u8> {
     let body: Vec<u8> = items.concat();
     let size = (body.len() + APE_FOOTER_LEN) as u32;
     let block = |flags: u32| {
@@ -167,4 +173,91 @@ pub(crate) fn apev2_tag(tags: &Tags, old: Option<&[u8]>) -> Vec<u8> {
     tag.extend(body);
     tag.extend(block(HAS_HEADER));
     tag
+}
+
+/// Valeurs non vides d'un champ ; un nom natif se compare sans casse.
+pub(crate) fn field_values<'a>(tags: &'a Tags, key: &TagKey) -> Vec<&'a str> {
+    let item = tags.items().iter().find(|item| match (&item.key, key) {
+        (TagKey::Native(name), TagKey::Native(wanted)) => name.eq_ignore_ascii_case(wanted),
+        (known, wanted) => known == wanted,
+    });
+    item.map(|item| item.values.iter().map(String::as_str).filter(|value| !value.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Champs couverts par une clé d'item : le total suit le numéro (« 3/12 »).
+fn covered_keys(key: TagKey, separate_totals: [bool; 2]) -> Vec<TagKey> {
+    match key {
+        TagKey::TrackNumber if !separate_totals[0] => vec![TagKey::TrackNumber, TagKey::TrackTotal],
+        TagKey::DiscNumber if !separate_totals[1] => vec![TagKey::DiscNumber, TagKey::DiscTotal],
+        key => vec![key],
+    }
+}
+
+/// APEv2 secondaire (MP3…) mis à jour sur place : seuls ses items existants changent,
+/// d'après l'écart entre `before` (tags lus) et `tags` ; rien n'est ajouté, un champ vidé
+/// est retiré, les images ne changent que si `pictures_changed`. Inchangé ou abîmé : `old`
+/// recopié octet pour octet.
+pub(crate) fn secondary_apev2_tag(old: &[u8], tags: &Tags, before: &Tags, pictures_changed: bool) -> Vec<u8> {
+    let Some(old_items) = parse_ape_items(old) else { return old.to_vec() };
+    let keys: Vec<Option<TagKey>> = old_items.iter().map(|item| item.is_text().then(|| text_key(&item.name))).collect();
+    let separate_totals = [TagKey::TrackTotal, TagKey::DiscTotal].map(|total| keys.contains(&Some(total)));
+    let mut changed = false;
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut written: Vec<TagKey> = Vec::new();
+    let mut pictures_used = vec![false; tags.pictures.len()];
+    for (old_item, key) in old_items.iter().zip(keys) {
+        if let Some(key) = key {
+            let covered = covered_keys(key.clone(), separate_totals);
+            if covered.iter().all(|key| field_values(tags, key) == field_values(before, key)) {
+                items.push(old_item.raw.to_vec());
+                continue;
+            }
+            changed = true;
+            // Même champ en double dans l'ancien tag : écrit une fois.
+            if written.contains(&key) {
+                continue;
+            }
+            written.push(key.clone());
+            let value = if covered.len() == 2 {
+                let [number, total] = [&covered[0], &covered[1]].map(|key| field_values(tags, key).first().map(|value| value.trim()));
+                match (number, total) {
+                    (Some(number), Some(total)) => format!("{number}/{total}"),
+                    (Some(number), None) => number.to_string(),
+                    (None, Some(total)) => format!("/{total}"),
+                    (None, None) => continue,
+                }
+            } else {
+                let values = field_values(tags, &key);
+                if values.is_empty() {
+                    continue;
+                }
+                values.join("\0")
+            };
+            items.push(item(&old_item.name, old_item.flags, value.as_bytes()));
+            continue;
+        }
+        let kind = old_item.is_binary().then(|| picture_kind(&old_item.name)).flatten();
+        let Some(kind) = kind.filter(|_| pictures_changed) else {
+            items.push(old_item.raw.to_vec());
+            continue;
+        };
+        // Image : remplacée par celle du même type, retirée s'il n'y en a plus.
+        let name_len = old_item.value.iter().position(|&byte| byte == 0).map_or(0, |end| end + 1);
+        let (file_name, old_data) = old_item.value.split_at(name_len.min(old_item.value.len()));
+        let Some(index) = tags.pictures.iter().enumerate().position(|(index, picture)| picture.kind == kind && !pictures_used[index]) else {
+            changed = true;
+            continue;
+        };
+        pictures_used[index] = true;
+        let data = picture_bytes(&tags.pictures[index].data);
+        if data == old_data {
+            items.push(old_item.raw.to_vec());
+        } else {
+            changed = true;
+            let mut value = file_name.to_vec();
+            value.extend_from_slice(data);
+            items.push(item(&old_item.name, old_item.flags, &value));
+        }
+    }
+    if changed { ape_block(&items) } else { old.to_vec() }
 }

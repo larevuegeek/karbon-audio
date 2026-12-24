@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 
 /// Tampon de copie de l'audio.
 const COPY_BUFFER: usize = 1 << 20;
+/// Renommage final : essais, et première attente (doublée : 40 à 320 ms, 600 ms en tout). Un
+/// indexeur ou un antivirus qui vient d'ouvrir le fichier le garde un instant.
+const RENAME_ATTEMPTS: u32 = 5;
+const RENAME_BACKOFF_MS: u64 = 40;
 
 /// Zones à remplacer sur place : (position, octets). La longueur du fichier ne change pas.
 pub(crate) fn patch_in_place(path: &Path, patches: &[(u64, Vec<u8>)]) -> io::Result<()> {
@@ -69,13 +73,56 @@ pub(crate) fn rewrite_atomically(path: &Path, build: impl FnOnce(&mut File, &mut
         let output = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
         output.sync_all()?;
         drop(output);
+        // Droits de l'original gardés (au mieux)
+        let _ = fs::set_permissions(&temporary, original.metadata()?.permissions());
         drop(original);
-        fs::rename(&temporary, path)
+        rename_with_retry(&temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// Renomme en réessayant brièvement ; un refus durable remonte après 600 ms.
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt + 1 >= RENAME_ATTEMPTS => return Err(error),
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(RENAME_BACKOFF_MS << attempt));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Attribut lecture seule levé le temps d'une écriture : les droits d'origine, à remettre
+/// ensuite (`None` : fichier déjà inscriptible).
+pub(crate) fn lift_read_only(path: &Path) -> io::Result<Option<fs::Permissions>> {
+    let original = fs::metadata(path)?.permissions();
+    if !original.readonly() {
+        return Ok(None);
+    }
+    fs::set_permissions(path, writable(&original))?;
+    Ok(Some(original))
+}
+
+/// Droits avec l'écriture pour le propriétaire seulement (`set_readonly(false)` l'ouvrirait
+/// à tous sous Unix).
+#[cfg(unix)]
+fn writable(permissions: &fs::Permissions) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    fs::Permissions::from_mode(permissions.mode() | 0o200)
+}
+
+#[cfg(not(unix))]
+fn writable(permissions: &fs::Permissions) -> fs::Permissions {
+    let mut permissions = permissions.clone();
+    permissions.set_readonly(false);
+    permissions
 }
 
 /// Copie `len` octets de `source` à partir de `start`.

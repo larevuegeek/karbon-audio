@@ -6,7 +6,7 @@ use crate::output::{OutputDevice, OutputOptions};
 
 #[test]
 #[ignore = "dépend des cartes son de la machine"]
-fn ouvre_le_dsd64_en_dop_ou_refuse_clairement() {
+fn opens_dsd64_as_dop_or_refuses_clearly() {
     let spec = AudioSpec { sample_rate: 2_822_400, channels: 2, format: SampleFormat::Dsd };
     for device in list_output_devices().unwrap() {
         let options = OutputOptions { device_id: Some(device.id.clone()), exclusive: true, ..OutputOptions::default() };
@@ -70,4 +70,21 @@ fn a_missing_device_falls_back_to_the_default_one() {
     let note = output.format().note.clone().unwrap_or_default();
     println!("{}", output.format());
     assert!(note.contains("introuvable, sortie par défaut"), "{note}");
+}
+
+#[test]
+fn fallback_reason_follows_the_error_kind() {
+    use crate::output::OutputFallback;
+    use std::io::{Error, ErrorKind};
+    assert_eq!(OutputFallback::from_error(&Error::new(ErrorKind::ResourceBusy, "")), OutputFallback::DeviceBusy);
+    assert_eq!(OutputFallback::from_error(&Error::new(ErrorKind::Unsupported, "")), OutputFallback::FormatRefused);
+    assert_eq!(OutputFallback::from_error(&Error::other("")), OutputFallback::Unavailable);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn fallback_reason_is_serialized_in_snake_case() {
+    use crate::output::OutputFallback;
+    assert_eq!(serde_json::to_string(&OutputFallback::DeviceBusy).unwrap(), "\"device_busy\"");
+    assert_eq!(serde_json::to_string(&OutputFallback::DopRefused).unwrap(), "\"dop_refused\"");
 }

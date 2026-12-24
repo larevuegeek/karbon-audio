@@ -8,6 +8,9 @@
 //! jusqu'à la cible, puis décodage d'une unité de plus en amont pour reconstituer le
 //! recouvrement des fenêtres. Le bruit de dither suit la position du générateur : après un
 //! déplacement il diffère de celui d'un décodage linéaire (la norme le laisse libre).
+//!
+//! Durée : le flux ne l'annonce pas, elle est estimée d'après la taille moyenne des premières
+//! unités (juste à débit fixe, cas de l'AC-3).
 
 use super::ac3_frame_decoder::Ac3FrameDecoder;
 use super::ac3_stream_reader::Ac3StreamReader;
@@ -17,6 +20,8 @@ use std::io::{self, Seek, SeekFrom};
 
 /// Écart minimal, en échantillons, entre deux entrées de l'index de déplacement.
 const INDEX_STEP: u64 = 16 * 1536;
+/// Unités dont l'en-tête est lu à l'ouverture pour estimer la durée.
+const ESTIMATE_UNITS: usize = 32;
 
 pub struct Ac3Decoder {
     reader: Ac3StreamReader,
@@ -29,6 +34,22 @@ pub struct Ac3Decoder {
     index: Vec<(u64, u64)>,
     trimmed: Vec<Vec<f32>>,
     finished: bool,
+    estimated: Option<u64>,
+}
+
+/// Durée d'après l'écart moyen des premières unités ; exacte si le flux s'y termine.
+fn estimate_frames(reader: &mut Ac3StreamReader, start: u64, end: u64) -> io::Result<Option<u64>> {
+    reader.reposition(start)?;
+    let Some((first, header)) = reader.skip_unit()? else { return Ok(None) };
+    let unit = header.samples() as u64;
+    // Échantillons des unités situées avant `last`, puis durée de celle-ci.
+    let (mut last, mut before, mut current) = (first, 0, unit);
+    for _ in 1..ESTIMATE_UNITS {
+        let Some((offset, header)) = reader.skip_unit()? else { return Ok(Some(before + current)) };
+        (last, before, current) = (offset, before + current, header.samples() as u64);
+    }
+    let units = before as f64 / unit as f64 * (end - first) as f64 / (last - first) as f64;
+    Ok(Some(units.round() as u64 * unit))
 }
 
 impl Ac3Decoder {
@@ -58,6 +79,7 @@ impl Ac3Decoder {
             }
         }
         let frame = frame.ok_or_else(|| invalid_data("Aucune trame AC-3 décodable"))?;
+        let estimated = estimate_frames(&mut reader, start, end)?;
         reader.reposition(start)?;
         let channels = usize::from(frame.spec().channels);
         Ok(Self {
@@ -68,6 +90,7 @@ impl Ac3Decoder {
             output_from: 0,
             trimmed: vec![Vec::with_capacity(1536); channels],
             finished: false,
+            estimated,
         })
     }
 
@@ -92,6 +115,10 @@ impl AudioDecoder for Ac3Decoder {
 
     fn total_frames(&self) -> Option<u64> {
         None
+    }
+
+    fn estimated_total_frames(&self) -> Option<u64> {
+        self.estimated
     }
 
     fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {

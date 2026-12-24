@@ -547,9 +547,12 @@ const COMMON_KEYS: [TagKey; 65] = [
 ];
 
 /// Autres noms en usage dans les commentaires Vorbis et APEv2 (en majuscules).
-const ALIASES: [(&str, TagKey); 22] = [
+const ALIASES: [(&str, TagKey); 25] = [
     ("TOTALTRACKS", TagKey::TrackTotal),
     ("TOTALDISCS", TagKey::DiscTotal),
+    ("DISKTOTAL", TagKey::DiscTotal),
+    ("DISK", TagKey::DiscNumber),
+    ("DISKNUMBER", TagKey::DiscNumber),
     ("ALBUM ARTIST", TagKey::AlbumArtist),
     ("YEAR", TagKey::Date),
     ("TRACK", TagKey::TrackNumber),

@@ -12,10 +12,17 @@ use super::alsa_ffi::{
     check_alsa, device_hints,
 };
 use super::audio_output::{
-    AudioOutput, HardwareFormat, HardwareSample, OutputDevice, OutputOptions, OutputState, output_unsupported,
+    AudioOutput, FallbackOutput, HardwareFormat, HardwareSample, OutputDevice, OutputFallback, OutputOptions, OutputState,
+    output_unsupported,
 };
 use super::format_candidates::{SampleCandidate, hardware_rate, sample_candidates};
+use super::output_details::{
+    DeviceBus, OutputDeviceDetails, SINK_PREFIX, UsbStream, hw_card, parse_usb_stream, sound_server_bus, sound_server_card,
+};
 use super::period_buffer::PeriodBuffer;
+use super::pulse_ffi::{Connection, sound_server};
+use super::pulse_output::PulseOutput;
+use super::pulse_plan::pulse_format_bits;
 use crate::decoder::{AudioBlock, AudioSpec, SampleFormat};
 use super::device_capabilities::DeviceCapabilities;
 use std::io;
@@ -31,16 +38,145 @@ pub fn list_devices() -> io::Result<Vec<OutputDevice>> {
     Ok(hints
         .into_iter()
         .filter(|hint: &DeviceHint| hint.io.as_deref().is_none_or(|io| io == "Output") && hint.name != "null")
-        .map(|hint| OutputDevice {
-            is_default: hint.name == "default",
-            name: if hint.description.is_empty() { hint.name.clone() } else { hint.description.replace('\n', " — ") },
-            id: hint.name,
-        })
+        .map(|hint| OutputDevice { is_default: hint.name == "default", name: hint_name(&hint), id: hint.name })
         .collect())
+}
+
+fn hint_name(hint: &DeviceHint) -> String {
+    if hint.description.is_empty() { hint.name.clone() } else { hint.description.replace('\n', " — ") }
+}
+
+/// Sorties du serveur son (`sink:…`), puis cartes en accès direct (`hw:…`) ; `default`
+/// seulement sans serveur son.
+pub fn list_details() -> io::Result<Vec<OutputDeviceDetails>> {
+    let mut list = Vec::new();
+    let server = sound_server().ok();
+    for sink in server.iter().flat_map(|server| &server.sinks) {
+        let property = |key: &str| sink.property(key);
+        let name = if sink.description.is_empty() { sink.name.clone() } else { sink.description.clone() };
+        let is_default = server.as_ref().and_then(|server| server.default_sink.as_deref()) == Some(sink.name.as_str());
+        let mut details = OutputDeviceDetails::new(format!("{SINK_PREFIX}{}", sink.name), name, is_default);
+        details.manufacturer = property("device.vendor.name");
+        details.adapter = property("alsa.card_name").or_else(|| property("api.alsa.card.name")).or_else(|| property("device.product.name"));
+        details.bus = sound_server_bus(&sink.name, property);
+        let card = sound_server_card(property);
+        let usb_channels = card.and_then(|(card, _)| usb_stream(card)).map(|stream| stream.channels);
+        details.max_channels = Some(u16::from(sink.spec.channels)).filter(|&channels| channels > 0).max(usb_channels);
+        details.direct_id = card.map(|(card, device)| direct_name(card, device));
+        list.push(details);
+    }
+    let sound_server_sinks = !list.is_empty();
+    if check_alsa().is_err() {
+        return Ok(list);
+    }
+    for hint in device_hints()? {
+        if hint.io.as_deref().is_some_and(|io| io != "Output") {
+            continue;
+        }
+        if hint.name.starts_with("hw:") {
+            let card = card_number(&hint.name);
+            let mut details = OutputDeviceDetails::new(hint.name.clone(), hint_name(&hint), false);
+            details.adapter = hint.description.lines().next().and_then(|line| line.split(',').next()).map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
+            details.bus = card.map(|card| {
+                if is_usb(card) {
+                    DeviceBus::Usb
+                } else if hint.description.to_ascii_lowercase().contains("hdmi") {
+                    DeviceBus::Hdmi
+                } else {
+                    DeviceBus::Internal
+                }
+            });
+            details.max_channels = card.and_then(usb_stream).map(|stream| stream.channels);
+            details.direct_id = Some(hint.name);
+            list.push(details);
+        } else if hint.name == "default" && !sound_server_sinks {
+            list.push(OutputDeviceDetails::new(hint.name.clone(), hint_name(&hint), true));
+        }
+    }
+    Ok(list)
+}
+
+/// Numéro de carte d'un nom `hw:` (`hw:1,0`, `hw:CARD=K7,DEV=0`, `hw:K7`).
+fn card_number(name: &str) -> Option<u32> {
+    let card = hw_card(name)?;
+    if let Ok(number) = card.parse() {
+        return Some(number);
+    }
+    // /proc/asound/K7 → card2
+    let target = std::fs::read_link(format!("/proc/asound/{card}")).ok()?;
+    target.file_name()?.to_str()?.strip_prefix("card")?.parse().ok()
+}
+
+/// Nom `hw:` stable d'une carte : son identifiant plutôt que son numéro.
+fn direct_name(card: u32, device: u32) -> String {
+    match std::fs::read_to_string(format!("/proc/asound/card{card}/id")) {
+        Ok(id) if !id.trim().is_empty() => format!("hw:CARD={},DEV={device}", id.trim()),
+        _ => format!("hw:{card},{device}"),
+    }
+}
+
+fn is_usb(card: u32) -> bool {
+    std::path::Path::new(&format!("/proc/asound/card{card}/usbid")).exists()
+}
+
+fn usb_stream(card: u32) -> Option<UsbStream> {
+    parse_usb_stream(&std::fs::read_to_string(format!("/proc/asound/card{card}/stream0")).ok()?)
+}
+
+/// Échec d'un accès direct : erreur à rendre telle quelle, ou raison et note du repli partagé.
+fn direct_failure(error: io::Error, name: &str, spec: AudioSpec, options: &OutputOptions) -> io::Result<(OutputFallback, String)> {
+    if spec.format == SampleFormat::Dsd {
+        return Err(output_unsupported(format!("DSD en DoP impossible sur {name} ({error}) : convertir le DSD en PCM")));
+    }
+    // Carte occupée : repli partagé, même en exclusif strict.
+    if options.strict_exclusive && error.kind() != io::ErrorKind::ResourceBusy {
+        return Err(output_unsupported(format!("accès direct refusé à {} Hz : {error}", spec.sample_rate)));
+    }
+    let fallback = match error.kind() {
+        io::ErrorKind::ResourceBusy => OutputFallback::DeviceBusy,
+        io::ErrorKind::NotFound => OutputFallback::NoDirectAccess,
+        _ => OutputFallback::FormatRefused,
+    };
+    Ok((fallback, format!("accès direct refusé : {error}")))
+}
+
+/// Sortie du serveur son ; en exclusif ou en DSD, la carte `hw:` qui est derrière.
+fn open_sink(sink: &str, spec: AudioSpec, options: &OutputOptions, buffer_us: u32) -> io::Result<Box<dyn AudioOutput>> {
+    let info = Connection::open()?
+        .sink(sink)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Sortie « {sink} » introuvable")))?;
+    let dsd = spec.format == SampleFormat::Dsd;
+    let mut fallback = None;
+    let mut note = None;
+    if options.exclusive || dsd {
+        match sound_server_card(|key| info.property(key)).map(|(card, device)| direct_name(card, device)) {
+            Some(direct) => match open_direct(&direct, spec, buffer_us) {
+                Ok(output) => return Ok(Box::new(output)),
+                Err(error) => {
+                    let (reason, text) = direct_failure(error, &direct, spec, options)?;
+                    fallback = Some(reason);
+                    note = Some(text);
+                }
+            },
+            None if dsd => {
+                return Err(output_unsupported(format!("DSD en DoP impossible via « {} » (pas d'accès direct) : convertir en PCM", info.description)));
+            }
+            None => {
+                fallback = Some(OutputFallback::NoDirectAccess);
+                note = Some(format!("« {} » n'a pas d'accès direct", info.description));
+            }
+        }
+    }
+    let output = PulseOutput::open(Some(sink), spec, buffer_us, note)?;
+    Ok(FallbackOutput::wrap(Box::new(output), fallback, None))
 }
 
 pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -> io::Result<Box<dyn AudioOutput>> {
     // Sans libasound : « Aucune sortie audio locale : libasound.so.2 introuvable ».
+    let buffer_us = if options.buffer_ms > 0 { options.buffer_ms } else { DEFAULT_BUFFER_MS } * 1000;
+    if let Some(sink) = device_id.and_then(|id| id.strip_prefix(SINK_PREFIX)) {
+        return open_sink(sink, spec, options, buffer_us);
+    }
     check_alsa()?;
     let dsd = spec.format == SampleFormat::Dsd;
     let name = match device_id {
@@ -49,41 +185,38 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
         None if options.exclusive || dsd => first_hw_device().unwrap_or_else(|| "default".into()),
         None => "default".into(),
     };
-    let buffer_us = if options.buffer_ms > 0 { options.buffer_ms } else { DEFAULT_BUFFER_MS } * 1000;
     let mut note = None;
+    let mut fallback = None;
     if name.starts_with("hw:") {
         match open_direct(&name, spec, buffer_us) {
             Ok(output) => return Ok(Box::new(output)),
-            Err(error) if dsd => {
-                return Err(output_unsupported(format!(
-                    "DSD en DoP impossible sur {name} ({error}) : convertir le DSD en PCM"
-                )));
+            Err(error) => {
+                let (reason, text) = direct_failure(error, &name, spec, options)?;
+                fallback = Some(reason);
+                note = Some(text);
             }
-            Err(error) if options.strict_exclusive => {
-                return Err(output_unsupported(format!("accès direct refusé à {} Hz : {error}", spec.sample_rate)));
-            }
-            Err(error) => note = Some(format!("accès direct refusé : {error}")),
         }
     } else if dsd {
         return Err(output_unsupported(format!(
             "DSD en DoP impossible via « {name} » (couche de conversion) : choisir un périphérique hw: ou convertir en PCM"
         )));
     } else if options.exclusive {
+        fallback = Some(OutputFallback::NoDirectAccess);
         note = Some(format!("« {name} » n'est pas un accès direct (hw:)"));
     }
     // Repli avec conversion : plughw: pour la même carte, puis le périphérique par défaut.
-    let mut fallbacks = Vec::new();
+    let mut candidates = Vec::new();
     match name.strip_prefix("hw:") {
-        Some(card) => fallbacks.push(format!("plughw:{card}")),
-        None => fallbacks.push(name.clone()),
+        Some(card) => candidates.push(format!("plughw:{card}")),
+        None => candidates.push(name.clone()),
     }
-    if !fallbacks.iter().any(|fallback| fallback == "default") {
-        fallbacks.push("default".into());
+    if !candidates.iter().any(|candidate| candidate == "default") {
+        candidates.push("default".into());
     }
     let mut last_error = None;
-    for fallback in fallbacks {
-        match open_converted(&fallback, spec, buffer_us, note.clone()) {
-            Ok(output) => return Ok(Box::new(output)),
+    for converted in candidates {
+        match open_converted(&converted, spec, buffer_us, note.clone()) {
+            Ok(output) => return Ok(FallbackOutput::wrap(Box::new(output), fallback, None)),
             Err(error) => last_error = Some(error),
         }
     }
@@ -91,8 +224,23 @@ pub fn open(spec: AudioSpec, device_id: Option<&str>, options: &OutputOptions) -
 }
 
 /// Formats acceptés en accès direct (`hw:`). Un autre périphérique passe par une couche
-/// de conversion qui accepte tout : rien n'y est bit-perfect, la liste reste vide.
+/// de conversion qui accepte tout : rien n'y est bit-perfect, la liste reste vide. Une
+/// sortie du serveur son donne ceux de sa carte et le format de son mélangeur.
 pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
+    if let Some(sink) = device_id.and_then(|id| id.strip_prefix(SINK_PREFIX)) {
+        let info = Connection::open()?
+            .sink(sink)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("Sortie « {sink} » introuvable")))?;
+        let direct = sound_server_card(|key| info.property(key)).map(|(card, device)| direct_name(card, device));
+        let mut capabilities = match direct {
+            Some(direct) if check_alsa().is_ok() => probe_direct(&direct).unwrap_or_default(),
+            _ => DeviceCapabilities::default(),
+        };
+        capabilities.mix_rate = Some(info.spec.rate);
+        capabilities.mix_bits = pulse_format_bits(info.spec.format);
+        capabilities.mix_channels = Some(u16::from(info.spec.channels));
+        return Ok(capabilities);
+    }
     check_alsa()?;
     let name = match device_id {
         Some(id) => id.to_string(),
@@ -101,8 +249,18 @@ pub fn capabilities(device_id: Option<&str>) -> io::Result<DeviceCapabilities> {
     if !name.starts_with("hw:") {
         return Ok(DeviceCapabilities::default());
     }
-    let pcm = PcmDevice::open(&name)?;
-    Ok(DeviceCapabilities::probe(true, |rate, candidate| pcm.supports(alsa_format(candidate.sample), rate, 2)))
+    probe_direct(&name)
+}
+
+/// Sonde une carte `hw:` ; tenue par le serveur son, une carte USB se lit dans /proc.
+fn probe_direct(name: &str) -> io::Result<DeviceCapabilities> {
+    match PcmDevice::open(name) {
+        Ok(pcm) => Ok(DeviceCapabilities::probe(true, |rate, candidate| pcm.supports(alsa_format(candidate.sample), rate, 2))),
+        Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+            card_number(name).and_then(usb_stream).map(|stream| stream.capabilities()).ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn first_hw_device() -> Option<String> {
