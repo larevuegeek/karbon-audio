@@ -206,6 +206,13 @@ impl DsdStereoRemodulator {
         })
     }
 
+    /// Filtres et modulateurs repartis de zéro, sans déplacer la source.
+    pub(crate) fn reset(&mut self) -> io::Result<()> {
+        self.modulators.iter_mut().for_each(SigmaDelta::reset);
+        self.previous = [0.0; 2];
+        self.pcm.reset()
+    }
+
     /// Le décodeur DSD d'origine (sa position est celle atteinte).
     pub fn into_inner(self) -> Box<dyn AudioDecoder> {
         self.pcm.into_inner()
@@ -244,8 +251,7 @@ impl AudioDecoder for DsdStereoRemodulator {
     fn seek(&mut self, frame: u64) -> io::Result<u64> {
         let factor = self.factor as u64;
         let reached = self.pcm.seek(frame / factor)?;
-        self.modulators.iter_mut().for_each(SigmaDelta::reset);
-        self.previous = [0.0; 2];
+        self.reset()?;
         Ok(reached * factor)
     }
 }

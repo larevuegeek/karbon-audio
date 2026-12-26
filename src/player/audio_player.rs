@@ -15,6 +15,7 @@
 use super::decode_thread::{DecodeThread, RingState};
 use super::output_thread::{OutputOpener, OutputThread, system_opener};
 use super::track_source::SourceProvider;
+use super::loop_range::LoopRange;
 use super::play_queue::{QueueItem, QueueItemId, QueueModel, QueueSnapshot, RepeatMode, SharedQueue, lock};
 use crate::library::TrackRef;
 use super::player_events::{EventHub, EventSubscription};
@@ -52,6 +53,7 @@ pub(super) enum PlayerCommand {
     SetCrossfade(Option<CrossfadeSettings>),
     SetEqualizer(Option<EqualizerSettings>),
     SetSpeed(f32),
+    SetLoop { item: QueueItemId, range: Option<LoopRange> },
     ReleaseOutput,
     Shutdown,
 }
@@ -108,6 +110,8 @@ pub struct PlayerStatus {
     pub equalizer_active: bool,
     /// Vitesse de lecture (1 : normale).
     pub speed: f32,
+    /// Boucle A-B de la piste entendue (`AudioPlayer::set_loop`).
+    pub loop_range: Option<LoopRange>,
     /// Tags portés par le flux entendu (radio Ogg chaînée : morceau en cours) ; `None`
     /// pour un fichier, dont les tags se lisent à part.
     pub stream_tags: Option<Tags>,
@@ -162,6 +166,9 @@ pub enum PlayerEvent {
     /// Les tags du flux entendu changent (radio Ogg chaînée : nouveau morceau), au moment
     /// où on l'entend. Aussi rendus par `PlayerStatus::stream_tags`.
     TagsChanged { item: QueueItemId, path: PathBuf, tags: Tags },
+    /// Retour au début de la boucle A-B (`AudioPlayer::set_loop`) : on entend de nouveau la
+    /// piste depuis `position_seconds`. Ni `TrackEnded`, ni `TrackStarted`.
+    Looped { item: QueueItemId, path: PathBuf, position_seconds: f64 },
     /// La musique est revenue après un silence dû à la lecture (disque, réseau ou piste
     /// suivante trop lents), d'au moins 300 ms. `position_seconds` : où la piste `item`
     /// reprend ; `silence_seconds` : durée entendue du silence. En DSD, la carte a reçu
@@ -440,6 +447,22 @@ impl AudioPlayer {
 
     pub fn set_repeat(&self, repeat: RepeatMode) -> io::Result<()> {
         self.edit(|queue| queue.repeat = repeat)
+    }
+
+    /// Boucle A-B sur l'entrée `item` : arrivée à la fin de `range`, la lecture reprend à son
+    /// début, sans fin, sans blanc et à l'échantillon près (`None` : plus de boucle). Vaut
+    /// quel que soit le mode de répétition, passe avant la piste suivante, et suit l'entrée
+    /// tant qu'elle est dans la file. Posée, déplacée ou retirée pendant la lecture : effet
+    /// immédiat. Fin passée depuis plus d'une seconde (déplacement au-delà) : la piste va
+    /// jusqu'à sa fin, puis reprend au début de la boucle. Sans effet sur un flux en direct.
+    /// Faux si l'entrée n'est pas dans la file.
+    pub fn set_loop(&self, item: QueueItemId, range: Option<LoopRange>) -> io::Result<bool> {
+        range.map_or(Ok(()), LoopRange::validate)?;
+        if lock(&self.inner.queue).index_of(item).is_none() {
+            return Ok(false);
+        }
+        self.send(PlayerCommand::SetLoop { item, range })?;
+        Ok(true)
     }
 
     pub fn queue(&self) -> QueueSnapshot {

@@ -134,6 +134,10 @@ rééchantillonnage, ReplayGain → blocs de 50 ms ─►│ file SPSC sans verr
   - La piste suivante est ouverte une seconde avant le début du fondu, puis mélangée à puissance constante (cos/sin) à partir de la trame exacte où il commence.
   - Le reste de la suivante devient son premier bloc : la position et les événements restent justes.
   - Toutes les pistes PCM passent alors en flottant à une fréquence commune. Le DSD n'est jamais fondu.
+- **Boucle A-B** (`loop_decoder.rs`) : un décodeur placé sous toutes les conversions coupe le bloc à B, se replace à A et note le saut ; les filtres reçoivent un flux continu.
+  - Chaque bloc porte son rang depuis le départ et ses retours à A ; la sortie en fait des segments de sa chronologie, la position revient donc à l'instant où on l'entend.
+  - Boucle changée pendant la lecture : la sortie calcule le rang où l'ancien et le nouveau chemin se séparent, jette ce qui suit, et le décodage y revient (filtres amorcés 100 ms avant), même s'il était passé à la piste suivante. Si la suite est déjà dans la carte, la lecture est reprise là où on l'entend, sous un fondu de 5 ms.
+  - Un retour à A plus lent que 200 ms fait préparer les suivants par un second décodeur ; les deux se relaient.
 - **File et identifiants** : la file est partagée entre la poignée (qui la modifie et rend aussitôt les identifiants), la sortie (navigation) et le décodage (piste suivante).
   - Chaque modification fait avancer une époque : les blocs décodés d'avance pour une suite qui n'existe plus sont jetés, sauf ceux de la piste qu'on entend.
   - `QueueItem` porte le chemin, la piste (`TrackId`) et la plage (`TrackRange`) : une piste d'image SACD ou de feuille CUE se joue seule, bornée à sa plage, et s'enchaîne sans blanc avec la suivante du disque.
@@ -156,6 +160,7 @@ Tests (`audio_player_tests.rs`, sortie simulée qui garde les échantillons et, 
 - DSD refusé : converti en PCM ;
 - préchargement : la piste reste lisible même si le fichier disparaît du disque ;
 - événements : reçus par un abonné asynchrone ;
+- boucle A-B (`audio_player_loop_tests.rs`, chaque trame porte son numéro) : tours exacts, pose, déplacement et retrait pendant la lecture, au hasard aussi, piste CUE, DoP, DSD converti, rééchantillonnage, vitesse, appareil en retard, pause, erreur de lecture, sortie perdue ;
 - égaliseur : même calcul que l'égaliseur seul, réglages neutres au bit près, DoP intact ;
 - égaliseur changé en cours de lecture : entendu aussitôt, sans saut (le test échoue si l'on retire le fondu de 20 ms), retour au bit-perfect.
 

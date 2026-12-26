@@ -25,6 +25,15 @@ impl DsdPcmDecoder {
         self.inner
     }
 
+    /// Filtres repartis de zéro (amorçage de quelques dixièmes de milliseconde), sans
+    /// déplacer la source.
+    pub(crate) fn reset(&mut self) -> io::Result<()> {
+        self.converter = DsdToPcm::new(self.dsd_rate, self.channels)?;
+        self.resampler = AudioResampler::with_quality(self.converter.output_rate(), self.spec.sample_rate, self.channels, self.quality);
+        self.finished = false;
+        Ok(())
+    }
+
     /// Coefficients du premier filtre (passe-bas de Blackman, avant le rééchantillonneur).
     pub fn filter_taps(&self) -> u32 {
         self.converter.filter_taps()
@@ -112,10 +121,7 @@ impl AudioDecoder for DsdPcmDecoder {
     fn seek(&mut self, frame: u64) -> io::Result<u64> {
         let bits = frame * u64::from(self.dsd_rate) / u64::from(self.spec.sample_rate);
         let reached = self.inner.seek(bits)?;
-        // Filtres repartis de zéro : le bruit d'amorçage dure quelques dixièmes de milliseconde.
-        self.converter = DsdToPcm::new(self.dsd_rate, self.channels)?;
-        self.resampler = AudioResampler::with_quality(self.converter.output_rate(), self.spec.sample_rate, self.channels, self.quality);
-        self.finished = false;
+        self.reset()?;
         Ok(reached * u64::from(self.spec.sample_rate) / u64::from(self.dsd_rate))
     }
 }

@@ -9,9 +9,14 @@
 //! l'a déjà dépassée (piste suivante décodée d'avance), il reprend juste après elle, sous
 //! une nouvelle époque, et la sortie jette les blocs devenus faux : rien ne s'entend.
 //!
+//! Boucle d'une piste : le retour à A se fait dans son décodeur ([`super::loop_decoder`]).
+//! Quand elle change alors que la suite est déjà décodée, la sortie indique la trame à partir
+//! de laquelle elle la jettera ; le décodage y revient.
+//!
 //! Fondu enchaîné : à l'approche de la fin d'une piste, la suivante est ouverte et mélangée
 //! (courbes à puissance constante) dans les derniers blocs de la première.
 
+use super::loop_range::LoopRange;
 use super::play_queue::{QueueItem, QueueItemId, SharedQueue, lock};
 use super::player_events::EventHub;
 use super::player_options::{CrossfadeSettings, DsdOutput, PlayerOptions, ReplayGainMode, ReplayGainSettings};
@@ -21,7 +26,7 @@ use super::track_source::{OutputPlan, PreparedTrack, SourceProvider, TrackSource
 use super::{PlayerEvent, PlayerStatus};
 use crate::decoder::{AudioSpec, SampleFormat};
 use crate::tags::TagKey;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -70,7 +75,21 @@ pub(super) enum DecodeCommand {
     Stop { generation: u64 },
     SetReplayGain(ReplayGainSettings),
     SetCrossfade(Option<CrossfadeSettings>),
+    /// Boucle de l'entrée `item` (`None` : retirée).
+    SetLoop { item: QueueItemId, range: Option<LoopRange>, place: LoopPlace },
     Shutdown,
+}
+
+/// Où en est la sortie dans l'entrée dont la boucle change.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LoopPlace {
+    /// Rien d'écrit qui en dépende : la boucle vaut pour ce qui sera décodé.
+    Unheard,
+    /// Une autre lecture est en cours d'écriture : on la garde, la suite est redécodée.
+    After { epoch: u64, keep: u64 },
+    /// La lecture `instance` est en cours d'écriture. La sortie garde ce qui est décodé avant
+    /// la trame rendue `cut` (trame `frame` de la piste) et jette le reste.
+    Written { epoch: u64, instance: u64, cut: u64, frame: u64 },
 }
 
 /// Lecture commencée : de quoi la reprendre et la comparer à ses voisines.
@@ -96,8 +115,6 @@ struct Active {
     item: QueueItemId,
     index: usize,
     album: Option<String>,
-    /// Position de la prochaine trame (trames jouées).
-    position: u64,
     /// Erreurs de lecture d'affilée, et moment de rouvrir la piste après la dernière.
     failures: usize,
     retry_at: Option<Instant>,
@@ -149,6 +166,7 @@ pub(super) struct DecodeThread {
     history: VecDeque<Started>,
     pending: Option<Pending>,
     plans: Vec<(AudioSpec, OutputPlan)>,
+    loops: HashMap<QueueItemId, LoopRange>,
     next_instance: u64,
     /// Fin de file déjà signalée à la sortie.
     end_sent: bool,
@@ -194,6 +212,7 @@ impl DecodeThread {
             history: VecDeque::new(),
             pending: None,
             plans: Vec::new(),
+            loops: HashMap::new(),
             next_instance: 1,
             end_sent: true,
             exhausted: true,
@@ -310,7 +329,8 @@ impl DecodeThread {
 
     fn new_chunk(&mut self, active: &Active) -> SampleChunk {
         let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
-        chunk.reset(self.generation, self.epoch, &active.source.info, active.position);
+        chunk.reset(self.generation, self.epoch, &active.source.info, active.source.position());
+        chunk.first = active.source.produced();
         chunk
     }
 
@@ -326,10 +346,9 @@ impl DecodeThread {
             None => Ok(()),
         };
         let before = chunk.frames;
-        let first_frame = active.position;
+        let first_frame = active.source.position();
         let result = reopened.and_then(|()| active.source.fill(&mut chunk));
         let added = chunk.frames - before;
-        active.position += added as u64;
         if self.fade.is_some() {
             self.mix_fade(&mut chunk, before, added, first_frame);
         }
@@ -469,14 +488,14 @@ impl DecodeThread {
 
     /// Crée la source d'une piste préparée et la rend courante.
     fn open(&mut self, prepared: PreparedTrack, item: &QueueItem, frame: u64, previous_album: Option<&str>) -> io::Result<()> {
-        let active = self.make_active(prepared, item, previous_album)?;
+        let active = self.make_active(prepared, item, previous_album, None)?;
         self.current = Some(active);
         // En direct, une reprise rouvre le flux là où l'application le donne.
         if frame > 0
             && let Some(active) = self.current.as_mut()
             && !active.source.info.live
         {
-            active.position = active.source.seek(frame)?;
+            active.source.seek(frame)?;
         }
         self.end_sent = false;
         self.exhausted = false;
@@ -484,7 +503,8 @@ impl DecodeThread {
         Ok(())
     }
 
-    fn make_active(&mut self, prepared: PreparedTrack, item: &QueueItem, previous_album: Option<&str>) -> io::Result<Active> {
+    /// `resumed` : lecture déjà commencée dont la piste est rouverte.
+    fn make_active(&mut self, prepared: PreparedTrack, item: &QueueItem, previous_album: Option<&str>, resumed: Option<u64>) -> io::Result<Active> {
         let source_spec = prepared.decoder.spec();
         let album = prepared.tags.get(&TagKey::Album).map(str::to_string);
         let album_gain = self.album_gain(album.as_deref(), previous_album);
@@ -500,19 +520,22 @@ impl DecodeThread {
         if dsd_to_pcm && plan.dsd_pcm_rate.or(fixed_rate).is_none() {
             plan.dsd_pcm_rate = Some(if source_spec.sample_rate.is_multiple_of(352_800) { 176_400 } else { 192_000 });
         }
-        let instance = self.next_instance;
-        self.next_instance += 1;
+        let instance = resumed.unwrap_or(self.next_instance);
+        self.next_instance = self.next_instance.max(instance + 1);
         self.current_preloaded = prepared.preloaded;
-        let source = TrackSource::new(instance, item.id, prepared, plan, fixed_rate, gain, self.options.resampler_quality, crossfade)?;
+        let mut source = TrackSource::new(instance, item.id, prepared, plan, fixed_rate, gain, self.options.resampler_quality, crossfade)?;
+        source.set_loop(self.loops.get(&item.id).copied());
         if pcm {
             self.stream_rate = Some(source.info.spec.sample_rate);
         }
         let index = self.index_of(item.id);
-        self.history.push_back(Started { instance, item: item.id, index, album: album.clone(), album_gain });
+        if resumed.is_none() {
+            self.history.push_back(Started { instance, item: item.id, index, album: album.clone(), album_gain });
+        }
         while self.history.len() > HISTORY {
             self.history.pop_front();
         }
-        Ok(Active { source, item: item.id, index, album, position: 0, failures: 0, retry_at: None })
+        Ok(Active { source, item: item.id, index, album, failures: 0, retry_at: None })
     }
 
     /// Gain d'album plutôt que de piste.
@@ -565,13 +588,17 @@ impl DecodeThread {
             return;
         }
         let Some(active) = self.current.as_ref() else { return };
+        // En boucle, la suivante n'arrive jamais.
+        if active.source.is_looping() {
+            return;
+        }
         let spec = active.source.info.spec;
         let Some(total) = active.source.info.total_frames else { return };
         let length = (u64::from(settings.duration_ms) * u64::from(spec.sample_rate) / 1000).min(total);
         // La suivante s'ouvre une seconde avant le début du fondu (les blocs du décodeur
         // peuvent être grands) ; le mélange commence à la trame exacte.
         let lookahead = u64::from(spec.sample_rate);
-        if spec.format != SampleFormat::Float || active.position + length + lookahead < total || length == 0 {
+        if spec.format != SampleFormat::Float || active.source.position() + length + lookahead < total || length == 0 {
             return;
         }
         let (item, index, album) = (active.item, active.index, active.album.clone());
@@ -588,10 +615,10 @@ impl DecodeThread {
             self.repend(next, prepared);
             return;
         }
-        match self.make_active(prepared, &next, album.as_deref()) {
+        match self.make_active(prepared, &next, album.as_deref(), None) {
             Ok(next_active) if next_active.source.info.spec == spec => {
                 let channels = usize::from(spec.channels);
-                let position = self.current.as_ref().map_or(total, |active| active.position);
+                let position = self.current.as_ref().map_or(total, |active| active.source.position());
                 // Fondu commencé en retard (piste plus courte que prévu) : sur ce qui reste.
                 let start = (total - length).max(position);
                 let length = (total - start).max(1);
@@ -619,7 +646,7 @@ impl DecodeThread {
         }
         // Assez d'échantillons de la suivante.
         while fade.buffer.first().map_or(0, Vec::len) < added {
-            fade.scratch.reset(self.generation, self.epoch, &fade.next.source.info, fade.next.position);
+            fade.scratch.reset(self.generation, self.epoch, &fade.next.source.info, 0);
             match fade.next.source.fill(&mut fade.scratch) {
                 Ok(more) => {
                     if let Some(planes) = fade.scratch.float_planes() {
@@ -627,7 +654,6 @@ impl DecodeThread {
                             buffer.extend_from_slice(&plane[..fade.scratch.frames]);
                         }
                     }
-                    fade.next.position += fade.scratch.frames as u64;
                     if !more {
                         break;
                     }
@@ -652,14 +678,15 @@ impl DecodeThread {
 
     /// Fin de la piste en fondu : la suivante, déjà entamée, devient la courante.
     fn finish_fade(&mut self, fade: Fade) {
-        let mut next = fade.next;
+        let next = fade.next;
         // Ce qui reste de la suivante non mélangé : son premier bloc propre.
         let leftover = fade.buffer.first().map_or(0, Vec::len);
-        let consumed = next.position - leftover as u64;
+        let consumed = next.source.produced() - leftover as u64;
         let mut chunk = self.free.pop().unwrap_or_else(SampleChunk::empty);
-        chunk.reset(self.generation, self.epoch, &next.source.info, consumed);
+        chunk.reset(self.generation, self.epoch, &next.source.info, next.source.frame_at(consumed));
+        chunk.first = consumed;
         chunk.append_float(&fade.buffer, &[]);
-        next.position = consumed + leftover as u64;
+        next.source.note_jumps(&mut chunk);
         // Le bloc de fin de la précédente part d'abord.
         if let Some(previous) = self.chunk.take() {
             self.outbox.push_back(previous);
@@ -750,9 +777,106 @@ impl DecodeThread {
                     self.stream_rate = None;
                 }
             }
+            DecodeCommand::SetLoop { item, range, place } => self.set_loop(item, range, place),
             DecodeCommand::Shutdown => {}
         }
         self.publish_queue();
+    }
+
+    /// Boucle posée, déplacée ou retirée sur `item`.
+    fn set_loop(&mut self, item: QueueItemId, range: Option<LoopRange>, place: LoopPlace) {
+        {
+            let queue = lock(&self.queue);
+            self.loops.retain(|id, _| queue.index_of(*id).is_some());
+        }
+        match range {
+            Some(range) => self.loops.insert(item, range),
+            None => self.loops.remove(&item),
+        };
+        if let Some(fade) = self.fade.as_mut().filter(|fade| fade.next.item == item) {
+            fade.next.source.set_loop(range);
+        }
+        match place {
+            LoopPlace::Unheard => {
+                if let Some(active) = self.current.as_mut().filter(|active| active.item == item) {
+                    active.source.set_loop(range);
+                }
+            }
+            LoopPlace::After { epoch, keep } => self.queue_changed(epoch, keep),
+            LoopPlace::Written { epoch, instance, cut, frame } => {
+                self.epoch = epoch;
+                self.splice(instance, range, cut, frame);
+            }
+        }
+    }
+
+    /// La boucle de la lecture `instance` change ; la sortie garde ce qui précède la trame
+    /// rendue `cut`. Rien de plus n'est décodé : la boucle s'applique à la suite. Sinon le
+    /// décodage revient à `cut`, même s'il était passé à la piste suivante.
+    fn splice(&mut self, instance: u64, range: Option<LoopRange>, cut: u64, frame: u64) {
+        let ours = |active: &Active| active.source.info.id == instance;
+        if self.fade.is_none()
+            && let Some(active) = self.current.as_mut().filter(|active| ours(active) && active.source.produced() <= cut && active.source.accepts_loop(range))
+        {
+            active.source.set_loop(range);
+            // Bloc entamé sous l'ancienne époque : la suite part dans un autre.
+            self.outbox.extend(self.chunk.take());
+            return;
+        }
+        let mut active = match self.current.take_if(|active| ours(active)).or_else(|| self.retired.take_if(|active| ours(active))) {
+            Some(active) => active,
+            None => match self.revive(instance, cut, frame) {
+                Ok(active) => active,
+                Err(error) => {
+                    if let Some(started) = self.history.iter().find(|started| started.instance == instance) {
+                        self.events.publish(PlayerEvent::Error { item: Some(started.item), path: None, message: error.to_string() });
+                    }
+                    self.queue_changed(self.epoch, instance);
+                    return;
+                }
+            },
+        };
+        let cut = cut.min(active.source.produced());
+        active.source.set_loop(range);
+        let back = if active.source.starts_after(cut) { active.source.resume_at(frame, cut) } else { active.source.rewind(cut) };
+        if let Err(error) = back {
+            self.error(active.item, &active.source.info.path, &error);
+        }
+        // La suivante, déjà ouverte, attendra la fin de la boucle.
+        if let Some(next) = self.current.as_ref().map(|next| next.item)
+            && let Some(prepared) = self.reuse(next, 0)
+        {
+            let entry = lock(&self.queue).items.iter().find(|entry| entry.id == next).cloned();
+            if let Some(entry) = entry {
+                self.repend(entry, prepared);
+            }
+        }
+        let started = self.chunk.take();
+        self.outbox.extend(started);
+        self.outbox.retain(|chunk| chunk.first < cut && chunk.track.as_ref().is_some_and(|track| track.id == instance));
+        self.fade = None;
+        self.skip_from = None;
+        if let Some(kept) = self.history.iter().position(|started| started.instance == instance) {
+            self.history.truncate(kept + 1);
+        }
+        self.current_preloaded = active.source.preloaded();
+        self.current = Some(active);
+        self.exhausted = false;
+        self.end_sent = false;
+        self.spawn_pending();
+    }
+
+    /// Rouvre la piste d'une lecture passée, pour la reprendre à la trame `frame` (rendue
+    /// après `produced` autres).
+    fn revive(&mut self, instance: u64, produced: u64, frame: u64) -> io::Result<Active> {
+        let gone = || io::Error::new(io::ErrorKind::NotFound, "Entrée retirée de la file");
+        let item = self.history.iter().find(|started| started.instance == instance).map(|started| started.item).ok_or_else(gone)?;
+        let entry = lock(&self.queue).items.iter().find(|entry| entry.id == item).cloned().ok_or_else(gone)?;
+        let prepared = prepare_track(&entry.path, entry.track, entry.range, 0, self.network_budget(), self.sources.as_ref())?;
+        let previous = self.album_before(item);
+        let mut active = self.make_active(prepared, &entry, previous.as_deref(), Some(instance))?;
+        active.source.resume_at(frame, produced)?;
+        Ok(active)
     }
 
     /// File modifiée : on garde la lecture `keep` ; si le décodage l'a dépassée, il reprend

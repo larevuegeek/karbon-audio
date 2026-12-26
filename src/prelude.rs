@@ -26,7 +26,7 @@ pub use crate::output::{
 
 #[cfg(feature = "player")]
 pub use crate::player::{
-    AudioPlayer, CrossfadeSettings, DsdOutput, EventSubscription, KeepOutput, MultichannelDsd, PlaybackChain, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
+    AudioPlayer, CrossfadeSettings, DsdOutput, EventSubscription, KeepOutput, LoopRange, MultichannelDsd, PlaybackChain, PlaybackState, PlayerEvent, PlayerOptions, PlayerStatus, QueueItem, QueueItemId, QueueSnapshot, ReplayGainMode,
     ReplayGainSettings, RepeatMode, SourceProvider, OutputOpener, system_opener, QualityProfile,
 };
 #[cfg(feature = "player")]

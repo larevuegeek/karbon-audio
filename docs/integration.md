@@ -244,7 +244,7 @@ Sous Windows et macOS, la liste suit `list_output_devices()`. Sous Linux, elle d
 
 - édition : `enqueue`, `enqueue_all`, `enqueue_next`, `remove`, `move_item`, `clear_queue` ;
 - navigation : `jump(id)`, `next`, `previous` (début de la piste en cours après 3 s) ;
-- répétition : `set_repeat` (`Off`, `One`, `All`) ;
+- répétition : `set_repeat` (`Off`, `One`, `All`), et boucle A-B d'une entrée avec `set_loop` (voir plus bas) ;
 - lecture de l'état : `queue()` donne un `QueueSnapshot` avec les entrées, celle qu'on entend et le mode de répétition.
 
 Modifier la file pendant la lecture ne coupe pas la piste entendue. Les pistes décodées d'avance qui n'ont plus leur place sont jetées, puis la suite est recalculée.
@@ -255,12 +255,13 @@ Modifier la file pendant la lecture ne coupe pas la piste entendue. Les pistes d
 - position et durée en secondes (durée estimée quand le fichier ne l'annonce pas : MP3 sans en-tête Xing) ;
 - format joué (`source`) et format matériel (`hardware`, avec sa note : repli, conversion) ;
 - `chain` : ce que le lecteur fait du son, pour un écran « chaîne audio » — codec, format décodé, DSD converti en PCM, réduction stéréo, fréquence d'origine si rééchantillonné, gain ReplayGain appliqué, et `fallback`, la raison d'un repli (voir plus bas) ;
+- `loop_range` : boucle A-B de la piste entendue ;
 - `stream_tags` : tags portés par le flux entendu (radio Ogg chaînée), `None` pour un fichier ;
 - secondes en tampon, volume et dernière erreur.
 
 La position suit l'horloge de la carte, latence comprise.
 
-**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished`, `Error`, `OutputLost`, `TagsChanged` (radio Ogg chaînée, voir plus bas) et `BufferUnderrun` (silence dû à une lecture trop lente, voir DoP). `PlayerEvent`, `PlayerStatus` et `PlaybackChain` sont `#[non_exhaustive]` : un `match` garde un cas `_`, et de nouveaux champs ou événements pourront s'ajouter sans casser l'intégration. Les événements se lisent de trois façons :
+**Événements.** `subscribe()` ouvre un abonnement indépendant, autant qu'on veut : interface, journal, WebSocket… Les événements possibles sont `TrackStarted` (avec le format matériel et l'indicateur `gapless`), `TrackEnded`, `QueueFinished`, `Error`, `OutputLost`, `TagsChanged` (radio Ogg chaînée, voir plus bas), `Looped` (retour au début d'une boucle A-B) et `BufferUnderrun` (silence dû à une lecture trop lente, voir DoP). `PlayerEvent`, `PlayerStatus` et `PlaybackChain` sont `#[non_exhaustive]` : un `match` garde un cas `_`, et de nouveaux champs ou événements pourront s'ajouter sans casser l'intégration. Les événements se lisent de trois façons :
 
 ```rust
 let mut events = player.subscribe();
@@ -365,6 +366,22 @@ let points: Vec<f64> = frequencies.iter().map(|&f| curve.response_db(f, 0)).coll
 - **Equalizer APO / AutoEQ.** `parse_equalizer_apo` lit `Preamp`, `Channel` et les filtres `PK`, `LSC`/`HSC` (avec Q ou pente), `LP`, `HP`, `BP`, `NO`, `AP`, en Q ou en largeur `BW Oct`. Les lignes non prises en charge (IIR, `LS 6dB`, `Delay`, `Convolution`…) sont rendues à part avec leur numéro. `to_equalizer_apo` écrit le format inverse.
 - **Bit-perfect.** Des réglages neutres (aucune bande active, tous les gains à 0) ne touchent pas au signal. Le DSD n'est jamais égalisé : DoP et DSD natif restent intacts, et `status().equalizer_active` vaut alors `false`.
 - **État.** `status().equalizer` rend les réglages en cours, `status().equalizer_active` dit s'ils agissent sur ce qu'on entend. Les réglages sont vérifiés à l'envoi (fréquences et Q positifs, gains de ±40 dB au plus) ; un réglage invalide renvoie `InvalidInput`.
+
+### Boucle A-B
+
+```rust
+let item = player.play(&track)?;
+player.set_loop(item, Some(LoopRange::new(12.480, Some(95.250))))?;   // de A à B, sans fin
+player.set_loop(item, Some(LoopRange::new(12.480, None)))?;           // introduction, puis de A à la fin
+player.set_loop(item, None)?;                                         // la lecture continue après B
+```
+
+- **Exacte.** Les bornes sont des secondes depuis le début de la piste (celui de la plage pour une piste CUE), ramenées à la trame la plus proche : la trame qui suit B − 1 est A. Ni blanc, ni fondu, ni répétition. Le raccord se fait sous le rééchantillonneur, la conversion DSD et l'étirement, qui ne le voient pas ; en DoP et en DSD natif, il tombe sur 16 bits et les marqueurs continuent.
+- **Prioritaire.** Une boucle passe avant la piste suivante, le mode de répétition et le fondu enchaîné. Elle appartient à l'entrée de la file (`QueueItemId`) : elle vaut dès que l'entrée est jouée et disparaît avec elle. `set_loop` rend `false` si l'entrée n'est pas dans la file, et `InvalidInput` pour des bornes impossibles (moins de 0,1 s entre les deux).
+- **À tout moment.** Posée, déplacée ou retirée pendant la lecture, elle vaut aussitôt : le son déjà décodé au-delà est redécodé sans que rien ne s'entende. Une fin posée là où l'on vient de passer (une seconde au plus : le bouton « B = maintenant ») fait revenir à A tout de suite.
+- **Après B.** Un déplacement au-delà de B joue la piste jusqu'à sa fin, puis reprend à A.
+- **État.** `status().loop_range` donne la boucle de la piste entendue. La position revient à A quand le retour s'entend, latence de la carte ou de l'appareil comprise, avec `PlayerEvent::Looped { item, path, position_seconds }`, émis aussi quand la pose fait revenir à A tout de suite. Ni `TrackEnded`, ni `TrackStarted`.
+- **Limites.** Sans effet sur un flux en direct. Les blocs d'un fichier Matroska ou WebM sont datés à la milliseconde : le retour y tombe à quelques millisecondes près. Dans un MP3, une position lue après un déplacement lointain est estimée (voir Déplacement) : une boucle posée d'oreille à ce moment-là peut tomber à côté de quelques dixièmes de seconde ; une fois la boucle en place, les déplacements sont exacts.
 
 ### Vitesse de lecture
 

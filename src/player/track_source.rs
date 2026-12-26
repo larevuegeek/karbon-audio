@@ -3,6 +3,8 @@
 //! l'accepte pas, rééchantillonnage, gain ReplayGain. Une chaîne neutre laisse passer les
 //! échantillons intacts (entiers d'un FLAC, bit-perfect) ; sinon tout passe en flottant.
 
+use super::loop_decoder::{DecoderOpener, LoopDecoder, SharedLoop, lock};
+use super::loop_range::LoopRange;
 use super::network_file::{NetworkFile, is_network_path};
 use super::play_queue::QueueItemId;
 use super::sample_chunk::{SampleChunk, TrackInfo};
@@ -29,7 +31,9 @@ pub type SourceProvider = Arc<dyn Fn(&Path) -> Option<io::Result<StreamInput>> +
 /// Piste ouverte, pas encore jouée.
 pub(super) struct PreparedTrack {
     pub path: PathBuf,
+    /// Toujours un [`LoopDecoder`], piloté par `loops`.
     pub decoder: Box<dyn AudioDecoder>,
+    pub loops: SharedLoop,
     pub tags: Tags,
     /// Octets gardés en mémoire (0 : lue depuis le disque).
     pub preloaded: u64,
@@ -46,6 +50,17 @@ pub(super) struct PreparedTrack {
 /// porte tout l'album. Un fichier du réseau qui tient dans `network_budget` est chargé en
 /// mémoire pendant qu'on le lit.
 pub(super) fn prepare_track(path: &Path, track: TrackId, range: Option<TrackRange>, preload_budget: u64, network_budget: u64, sources: Option<&SourceProvider>) -> io::Result<PreparedTrack> {
+    let mut prepared = open_track(path, track, range, preload_budget, network_budget, sources)?;
+    let (path, sources) = (path.to_path_buf(), sources.cloned());
+    let opener: DecoderOpener = Arc::new(move || Ok(open_track(&path, track, range, 0, network_budget, sources.as_ref())?.decoder));
+    let (decoder, loops) = LoopDecoder::new(prepared.decoder, (!prepared.live).then_some(opener));
+    prepared.decoder = Box::new(decoder);
+    prepared.loops = loops;
+    Ok(prepared)
+}
+
+fn open_track(path: &Path, track: TrackId, range: Option<TrackRange>, preload_budget: u64, network_budget: u64, sources: Option<&SourceProvider>) -> io::Result<PreparedTrack> {
+    let loops = SharedLoop::default();
     let with_path = |error: io::Error| io::Error::new(error.kind(), format!("{} : {error}", path.display()));
     let bounded = |decoder: Box<dyn AudioDecoder>| -> io::Result<Box<dyn AudioDecoder>> {
         match range {
@@ -56,7 +71,7 @@ pub(super) fn prepare_track(path: &Path, track: TrackId, range: Option<TrackRang
     if track != TrackId::WHOLE {
         let decoder = bounded(open_audio_track(path, track, DecoderOptions::default()).map_err(with_path)?)?;
         let tags = read_track_tags(path, track).unwrap_or_default();
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0, loading: false, live: false, codec: None });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, loops, tags, preloaded: 0, loading: false, live: false, codec: None });
     }
     // Flux de l'application : pas de préchargement (la fin n'est pas encore arrivée) ; les
     // tags d'un morceau sont lus sur sa tête, ceux d'une radio n'existent pas.
@@ -72,26 +87,26 @@ pub(super) fn prepare_track(path: &Path, track: TrackId, range: Option<TrackRang
         };
         let (decoder, codec) = open_stream_decoder_with_codec(input, DecoderOptions::default()).map_err(with_path)?;
         let decoder = if live { decoder } else { bounded(decoder)? };
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0, loading: false, live, codec });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, loops, tags, preloaded: 0, loading: false, live, codec });
     }
     let size = fs::metadata(path).map_err(with_path)?.len();
     if range.is_none() && preload_budget > 0 && size <= preload_budget {
         let bytes = fs::read(path).map_err(with_path)?;
         let tags = read_tags_from(Cursor::new(bytes.as_slice())).unwrap_or_default();
         let (decoder, codec) = open_analysed_decoder(Box::new(Cursor::new(bytes)), DecoderOptions::default()).map_err(with_path)?;
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: size, loading: false, live: false, codec: Some(codec) });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, loops, tags, preloaded: size, loading: false, live: false, codec: Some(codec) });
     }
     if range.is_none() && size <= network_budget && is_network_path(path) {
         let file = NetworkFile::open(path, size).map_err(with_path)?;
         let (decoder, codec) = open_analysed_decoder(Box::new(file), DecoderOptions::default()).map_err(with_path)?;
         let tags = read_tags(path).unwrap_or_default();
-        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: size, loading: true, live: false, codec: Some(codec) });
+        return Ok(PreparedTrack { path: path.to_path_buf(), decoder, loops, tags, preloaded: size, loading: true, live: false, codec: Some(codec) });
     }
     let file = fs::File::open(path).map_err(with_path)?;
     let (decoder, codec) = open_analysed_decoder(Box::new(file), DecoderOptions::default()).map_err(with_path)?;
     let decoder = bounded(decoder)?;
     let tags = read_tags(path).unwrap_or_default();
-    Ok(PreparedTrack { path: path.to_path_buf(), decoder, tags, preloaded: 0, loading: false, live: false, codec: Some(codec) })
+    Ok(PreparedTrack { path: path.to_path_buf(), decoder, loops, tags, preloaded: 0, loading: false, live: false, codec: Some(codec) })
 }
 
 /// Conversions imposées par la sortie, apprises à l'ouverture du périphérique.
@@ -150,11 +165,23 @@ impl SourceDecoder {
             SourceDecoder::Remodulated(decoder) => decoder.into_inner(),
         }
     }
+
+    /// Filtres repartis de zéro, sans déplacer le décodeur.
+    fn reset(&mut self) -> io::Result<()> {
+        match self {
+            SourceDecoder::Plain(_) => Ok(()),
+            SourceDecoder::DsdPcm(decoder) => decoder.reset(),
+            SourceDecoder::Remodulated(decoder) => decoder.reset(),
+        }
+    }
 }
 
 pub(super) struct TrackSource {
     pub info: Arc<TrackInfo>,
     decoder: SourceDecoder,
+    loops: SharedLoop,
+    /// Durée de la piste, en trames du décodeur.
+    total: Option<u64>,
     /// Tags et octets préchargés de la piste ouverte (rendus avec le décodeur).
     tags: Tags,
     preloaded: u64,
@@ -165,8 +192,11 @@ pub(super) struct TrackSource {
     quality: ResamplerQuality,
     /// Format produit par le décodeur (avant traitement).
     source: AudioSpec,
-    /// Trames lues du décodeur depuis le début ou le dernier déplacement (trames source).
-    decoded: u64,
+    /// Trames rendues depuis le départ ou le dernier déplacement, tours de boucle compris
+    /// (trames jouées).
+    produced: u64,
+    /// Trames à jeter après un retour en arrière, le temps que les filtres se remplissent.
+    skip: u64,
     scratch: Vec<Vec<f32>>,
     resampled: Vec<Vec<f32>>,
     /// Coefficients de la réduction stéréo (vide : canaux conservés).
@@ -193,6 +223,7 @@ impl TrackSource {
     ) -> io::Result<Self> {
         let original = prepared.decoder;
         let decoded = original.spec();
+        let total = original.total_frames();
         let dsd = decoded.format == SampleFormat::Dsd;
         // DSD recodé en stéréo refusé à son tour : PCM réduit depuis la source
         let stereo = (plan.stereo || (plan.remodulate && dsd)) && decoded.channels > 2;
@@ -246,6 +277,8 @@ impl TrackSource {
         Ok(Self {
             info: Arc::new(TrackInfo { id, item, path: prepared.path, spec, total_frames, estimated_frames, chain, live: prepared.live }),
             decoder,
+            loops: prepared.loops,
+            total,
             tags: prepared.tags,
             preloaded: prepared.preloaded,
             loading: prepared.loading,
@@ -253,7 +286,8 @@ impl TrackSource {
             resampler,
             quality,
             source,
-            decoded: 0,
+            produced: 0,
+            skip: 0,
             scratch: vec![Vec::new(); channels],
             resampled: vec![Vec::new(); usize::from(mixed_channels)],
             downmix,
@@ -276,7 +310,7 @@ impl TrackSource {
     /// La piste ouverte, rendue pour une nouvelle source (déplacement, reprise) : ni
     /// réouverture ni relecture du fichier. Le décodeur reste là où il en était.
     pub(super) fn into_prepared(self) -> PreparedTrack {
-        PreparedTrack { path: self.info.path.clone(), decoder: self.decoder.into_inner(), tags: self.tags, preloaded: self.preloaded, loading: self.loading, live: self.info.live, codec: self.info.chain.codec }
+        PreparedTrack { path: self.info.path.clone(), decoder: self.decoder.into_inner(), loops: self.loops, tags: self.tags, preloaded: self.preloaded, loading: self.loading, live: self.info.live, codec: self.info.chain.codec }
     }
 
     /// Reprend sur la piste rouverte après une erreur de lecture, juste après la dernière
@@ -294,8 +328,12 @@ impl TrackSource {
         if decoder.get().spec() != self.source {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "La piste rouverte n'a plus le même format"));
         }
-        decoder.get().seek(self.decoded)?;
+        lock(&prepared.loops).resume_from(&lock(&self.loops));
+        self.loops = prepared.loops;
         self.decoder = decoder;
+        if matches!(self.decoder, SourceDecoder::DsdPcm(_) | SourceDecoder::Remodulated(_)) {
+            self.rewind(self.produced)?;
+        }
         self.tags = prepared.tags;
         self.preloaded = prepared.preloaded;
         self.loading = prepared.loading;
@@ -303,26 +341,143 @@ impl TrackSource {
         Ok(())
     }
 
-    /// Se place à la trame `frame` (trames jouées) ; renvoie la position atteinte.
-    pub(super) fn seek(&mut self, frame: u64) -> io::Result<u64> {
+    /// Se place à la trame `frame` (trames jouées).
+    pub(super) fn seek(&mut self, frame: u64) -> io::Result<()> {
         let (played, source) = (u64::from(self.info.spec.sample_rate), u64::from(self.source.sample_rate.max(1)));
-        let reached = self.decoder.get().seek_near(frame * source / played.max(1))?;
-        self.decoded = reached;
+        self.decoder.get().seek_near(frame * source / played.max(1))?;
+        self.reset_resampler();
+        (self.produced, self.skip) = (0, 0);
+        self.finished = false;
+        Ok(())
+    }
+
+    fn reset_resampler(&mut self) {
         if let Some(resampler) = &self.resampler {
             self.resampler = Some(AudioResampler::with_quality(resampler.input_rate(), resampler.output_rate(), self.resampled.len(), self.quality));
         }
+    }
+
+    // ----- Boucle -----
+
+    /// Boucle de la piste (`None` : aucune), à partir de ce qui reste à décoder. Un flux en
+    /// direct n'en a pas, un début au-delà de la fin non plus.
+    pub(super) fn set_loop(&mut self, range: Option<LoopRange>) {
+        let range = self.loop_frames(range);
+        lock(&self.loops).set_range(range);
+    }
+
+    fn loop_frames(&self, range: Option<LoopRange>) -> Option<(u64, Option<u64>)> {
+        let (start, end) = range.filter(|_| !self.info.live)?.frames(self.info.chain.decoded);
+        self.total.is_none_or(|total| start < total).then_some((start, end))
+    }
+
+    pub(super) fn is_looping(&self) -> bool {
+        lock(&self.loops).is_looping()
+    }
+
+    /// Trames rendues depuis le départ, tours compris (trames jouées).
+    pub(super) fn produced(&self) -> u64 {
+        self.produced
+    }
+
+    /// Place dans la piste de la trame rendue `produced` (trames jouées).
+    pub(super) fn frame_at(&self, produced: u64) -> u64 {
+        let state = lock(&self.loops);
+        let jump = state.recent_jumps().find(|jump| self.info.to_played(jump.read) <= produced).unwrap_or(state.origin());
+        self.info.to_played(jump.frame) + produced.saturating_sub(self.info.to_played(jump.read))
+    }
+
+    /// Place de la prochaine trame rendue.
+    pub(super) fn position(&self) -> u64 {
+        self.frame_at(self.produced)
+    }
+
+    /// La boucle peut changer pour `range` sans rien redécoder.
+    pub(super) fn accepts_loop(&self, range: Option<LoopRange>) -> bool {
+        lock(&self.loops).follows(self.info.to_decoded(self.produced), self.loop_frames(range))
+    }
+
+    /// Reprend à la trame rendue `produced`, déjà passée : la suite est redécodée selon la
+    /// boucle en place. Les filtres repartent un peu avant, pour rendre le même son.
+    pub(super) fn rewind(&mut self, produced: u64) -> io::Result<()> {
+        let wanted = self.info.to_decoded(produced);
+        let start = self.filter_start(wanted).max(lock(&self.loops).origin().read);
+        self.decoder.reset()?;
+        self.reset_resampler();
+        lock(&self.loops).rewind(start, wanted);
+        self.skip = produced.saturating_sub(self.info.to_played(start));
+        self.produced = produced;
         self.finished = false;
-        Ok(reached * played / source)
+        Ok(())
+    }
+
+    /// Départ des filtres 100 ms avant `wanted`, où les échantillons des deux fréquences
+    /// tombent ensemble : les mêmes instants sont calculés.
+    fn filter_start(&self, wanted: u64) -> u64 {
+        if self.resampler.is_none() && matches!(self.decoder, SourceDecoder::Plain(_)) {
+            return wanted;
+        }
+        let decoded = u64::from(self.info.chain.decoded.sample_rate.max(1));
+        let mut common = gcd(decoded, gcd(u64::from(self.source.sample_rate), u64::from(self.info.spec.sample_rate)));
+        if self.info.chain.decoded.format == SampleFormat::Dsd {
+            // Étape intermédiaire de la conversion DSD → PCM.
+            common = gcd(common, if decoded.is_multiple_of(352_800) { 352_800 } else { 384_000 });
+        }
+        let step = decoded / common.max(1);
+        wanted.saturating_sub(decoded / 10) / step * step
+    }
+
+    /// La trame rendue `produced` l'a été avant que la piste soit rouverte.
+    pub(super) fn starts_after(&self, produced: u64) -> bool {
+        self.info.to_decoded(produced) < lock(&self.loops).origin().read
+    }
+
+    /// Reprend à la trame `frame` de la piste comme si `produced` trames étaient déjà rendues
+    /// (piste rouverte pour refaire sa fin) ; filtres amorcés un peu avant, comme [`Self::rewind`].
+    pub(super) fn resume_at(&mut self, frame: u64, produced: u64) -> io::Result<()> {
+        let (wanted, place) = (self.info.to_decoded(produced), self.info.to_decoded(frame));
+        let back = (wanted - self.filter_start(wanted)).min(place);
+        self.decoder.reset()?;
+        self.reset_resampler();
+        lock(&self.loops).resume(place - back, wanted - back, wanted);
+        self.skip = produced.saturating_sub(self.info.to_played(wanted - back));
+        self.produced = produced;
+        self.finished = false;
+        Ok(())
     }
 
     /// Décode un bloc et l'ajoute à `chunk` (préparé pour cette piste). Faux en fin de piste.
     /// Des tags du flux qui changent sont attachés au bloc.
+    /// Les retours au début de la boucle y sont notés.
     pub(super) fn fill(&mut self, chunk: &mut SampleChunk) -> io::Result<bool> {
+        let before = chunk.frames;
         let more = self.fill_block(chunk)?;
+        if self.skip > 0 {
+            let dropped = self.skip.min((chunk.frames - before) as u64);
+            chunk.remove(before, dropped as usize);
+            self.skip -= dropped;
+        }
+        self.produced += (chunk.frames - before) as u64;
+        self.note_jumps(chunk);
         if let Some(tags) = self.decoder.get().take_stream_tags() {
             chunk.tags = Some(Arc::new(tags));
         }
         Ok(more)
+    }
+
+    pub(super) fn note_jumps(&self, chunk: &mut SampleChunk) {
+        chunk.jumps.clear();
+        let last = chunk.first + chunk.frames as u64;
+        for jump in lock(&self.loops).recent_jumps() {
+            let at = self.info.to_played(jump.read);
+            if at < chunk.first {
+                break;
+            }
+            if at <= last {
+                chunk.jumps.push(((at - chunk.first) as usize, self.info.to_played(jump.frame)));
+            }
+        }
+        chunk.jumps.reverse();
     }
 
     fn fill_block(&mut self, chunk: &mut SampleChunk) -> io::Result<bool> {
@@ -339,7 +494,6 @@ impl TrackSource {
             }
             return Ok(false);
         };
-        self.decoded += block.frames as u64;
         if !processed {
             chunk.append(&block, &self.expand);
             return Ok(true);
@@ -377,6 +531,10 @@ impl TrackSource {
         }
         Ok(true)
     }
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// Canal source de chacun des `target` canaux joués : le mono va sur les deux premiers,

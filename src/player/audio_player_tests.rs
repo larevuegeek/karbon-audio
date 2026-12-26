@@ -2272,3 +2272,6 @@ fn cue_ranges_of_a_surround_dsd_are_remodulated_gapless() {
     let expected = 2_822_400 * 4 / 10 / 8;
     assert!(bytes.len().abs_diff(expected) < 2 * 4096, "{} octets pour {expected}", bytes.len());
 }
+
+#[path = "audio_player_loop_tests.rs"]
+mod loops;

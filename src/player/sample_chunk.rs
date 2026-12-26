@@ -3,6 +3,7 @@
 //! bloc joué au décodage, qui le remplit à nouveau sans réallouer.
 
 use super::PlaybackChain;
+use super::loop_range::LoopRange;
 use super::play_queue::QueueItemId;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::tags::Tags;
@@ -33,6 +34,31 @@ impl TrackInfo {
     pub fn duration_seconds(&self) -> Option<f64> {
         self.total_frames.or(self.estimated_frames).map(|frames| frames as f64 / f64::from(self.spec.sample_rate.max(1)))
     }
+
+    /// Trame jouée où s'entend la trame `frame` du décodeur.
+    pub fn to_played(&self, frame: u64) -> u64 {
+        rescale(frame, self.chain.decoded.sample_rate, self.spec.sample_rate, true)
+    }
+
+    /// Trame du décodeur dont vient la trame jouée `frame`.
+    pub fn to_decoded(&self, frame: u64) -> u64 {
+        rescale(frame, self.spec.sample_rate, self.chain.decoded.sample_rate, false)
+    }
+
+    /// Boucle en trames jouées ; `None` : aucune, ou début au-delà de la fin.
+    pub fn loop_frames(&self, range: Option<LoopRange>) -> Option<(u64, Option<u64>)> {
+        let (start, end) = range.filter(|_| !self.live)?.frames(self.chain.decoded);
+        let start = self.to_played(start);
+        self.total_frames.is_none_or(|total| start < total).then(|| (start, end.map(|end| self.to_played(end))))
+    }
+}
+
+fn rescale(frame: u64, from: u32, to: u32, up: bool) -> u64 {
+    if from == to {
+        return frame;
+    }
+    let (value, from) = (u128::from(frame) * u128::from(to), u128::from(from.max(1)));
+    (if up { value.div_ceil(from) } else { value / from }) as u64
 }
 
 /// Plans d'un bloc, dans la représentation du format joué.
@@ -60,6 +86,10 @@ pub(super) struct SampleChunk {
     pub track: Option<Arc<TrackInfo>>,
     /// Position de la première trame dans la piste (trames jouées).
     pub start_frame: u64,
+    /// Rang de la première trame depuis le départ de cette lecture, tours de boucle compris.
+    pub first: u64,
+    /// Retours au début de la boucle : trame du bloc, et place dans la piste à partir d'elle.
+    pub jumps: Vec<(usize, u64)>,
     pub frames: usize,
     pub data: ChunkData,
     /// Dernier bloc de la piste.
@@ -82,7 +112,7 @@ fn extend_planes<T: Copy>(planes: &mut [Vec<T>], source: &[Vec<T>], layout: &[Op
 
 impl SampleChunk {
     pub(super) fn empty() -> Self {
-        Self { kind: ChunkKind::Audio, generation: 0, epoch: 0, track: None, start_frame: 0, frames: 0, data: ChunkData::Int(Vec::new()), end_of_track: false, tags: None }
+        Self { kind: ChunkKind::Audio, generation: 0, epoch: 0, track: None, start_frame: 0, first: 0, jumps: Vec::new(), frames: 0, data: ChunkData::Int(Vec::new()), end_of_track: false, tags: None }
     }
 
     /// Prépare le bloc pour une piste : plans de la bonne représentation, vides.
@@ -109,6 +139,8 @@ impl SampleChunk {
         self.epoch = epoch;
         self.track = Some(Arc::clone(track));
         self.start_frame = start_frame;
+        self.first = 0;
+        self.jumps.clear();
         self.frames = 0;
         self.end_of_track = false;
         self.tags = None;
@@ -124,6 +156,27 @@ impl SampleChunk {
             _ => return,
         }
         self.frames += block.frames;
+    }
+
+    /// Retire `count` trames à partir de `at`.
+    pub(super) fn remove(&mut self, at: usize, count: usize) {
+        fn cut<T>(planes: &mut [Vec<T>], at: usize, count: usize) {
+            planes.iter_mut().for_each(|plane| drop(plane.drain(at..at + count)));
+        }
+        match &mut self.data {
+            ChunkData::Int(planes) => cut(planes, at, count),
+            ChunkData::Float(planes) => cut(planes, at, count),
+            ChunkData::Dsd(planes) => cut(planes, at / 8, count / 8),
+        }
+        self.frames -= count;
+    }
+
+    /// Place dans la piste de la trame `offset` du bloc.
+    pub(super) fn frame_at(&self, offset: usize) -> u64 {
+        match self.jumps.iter().rev().find(|(at, _)| *at <= offset) {
+            Some((at, frame)) => frame + (offset - at) as u64,
+            None => self.start_frame + offset as u64,
+        }
     }
 
     /// Planes flottantes (bloc traité).

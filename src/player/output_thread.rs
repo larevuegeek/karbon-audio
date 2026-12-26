@@ -17,13 +17,18 @@
 //! - DSD : tampon vide (disque lent, piste suivante longue à ouvrir), la carte reçoit du
 //!   silence DSD au lieu de rien, et un saut ou un déplacement ne coupe pas le flux : le DAC
 //!   ne décroche jamais. Un silence dû à la lecture est signalé (`BufferUnderrun`).
+//! - Boucle : chaque bloc note les retours au début ; la position y revient quand on les
+//!   entend. Boucle changée en cours de route : ce qui est décodé jusque-là où l'ancien et
+//!   le nouveau chemin se séparent est gardé, la suite est jetée. Si elle est déjà dans la
+//!   carte, la lecture est reprise là où on l'entend.
 //! - Après un arrêt ou la fin de la file, la sortie reste ouverte le temps de
 //!   `keep_output_after_stop` (en DoP, avec du silence DSD) : une lecture relancée repart
 //!   aussitôt, sans rouvrir le DAC.
 
 use super::audio_player::{PlaybackChain, PlaybackState, PlayerCommand, PlayerEvent, PlayerStatus, clamp_speed};
-use super::decode_thread::{DecodeCommand, RingState};
+use super::decode_thread::{DecodeCommand, LoopPlace, RingState};
 use super::equalizer_stage::EqualizerStage;
+use super::loop_range::LoopRange;
 use super::play_queue::{QueueItemId, SharedQueue, lock};
 use super::player_events::EventHub;
 use super::player_options::{KeepOutput, MultichannelDsd, PlayerOptions};
@@ -34,7 +39,7 @@ use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::dsp::TimeStretcher;
 use crate::output::{AudioOutput, HardwareFormat, OutputFallback, OutputOptions, OutputState, open_audio_output};
 use crate::tags::Tags;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -72,16 +77,43 @@ const MIN_UNDERRUN: Duration = Duration::from_millis(300);
 /// Reprises après une sortie perdue, au plus, sur cette durée ; au-delà, l'erreur remonte.
 const MAX_RECOVERIES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+/// Fin de boucle posée là où on vient de passer, à cette distance au plus (en secondes) :
+/// retour au début tout de suite. Au-delà, la piste va jusqu'à sa fin.
+const JUST_PASSED: f64 = 1.0;
 
 /// Portion du flux écrit appartenant à une piste ; positions en trames écrites depuis le
 /// dernier vidage (silences compris).
-/// Un changement de vitesse coupe la piste en deux segments (sans annonce).
+/// Un changement de vitesse ou un retour au début de la boucle coupe la piste en deux
+/// segments (sans annonce de début ni de fin).
 struct Segment {
     track: Arc<TrackInfo>,
     start_written: u64,
     base_frame: u64,
     /// Trames de la piste par trame écrite.
     speed: f64,
+    /// Commence par un retour au début de la boucle.
+    looped: bool,
+}
+
+/// Prochaine trame à écrire : sa lecture, son rang dans cette lecture, sa place dans la piste.
+struct Cursor {
+    track: Arc<TrackInfo>,
+    rank: u64,
+    frame: u64,
+}
+
+impl Cursor {
+    fn new(chunk: &SampleChunk, offset: usize) -> Option<Self> {
+        let track = Arc::clone(chunk.track.as_ref()?);
+        Some(Self { track, rank: chunk.first + offset as u64, frame: chunk.frame_at(offset) })
+    }
+}
+
+/// Fin des blocs d'avant l'époque `epoch` pour la lecture `instance` : la boucle a changé.
+struct Cut {
+    epoch: u64,
+    instance: u64,
+    rank: u64,
 }
 
 #[derive(Default)]
@@ -121,6 +153,15 @@ impl Timeline {
     fn audio_at(&self, written: u64) -> u64 {
         let silence: u64 = self.gaps.iter().map(|&(start, len)| len.min(written.saturating_sub(start))).sum();
         written - silence
+    }
+
+    /// Segment entendu quand `played` trames sont jouées, et si la musique écrite depuis en
+    /// est la suite directe (ni retour au début, ni autre piste).
+    fn heard(&self, played: u64) -> Option<(&Segment, bool)> {
+        let index = self.segments.iter().rposition(|segment| segment.start_written <= played).unwrap_or(0);
+        let heard = self.segments.get(index)?;
+        let direct = self.segments.iter().skip(index + 1).all(|next| !next.looped && next.track.id == heard.track.id);
+        Some((heard, direct))
     }
 
     /// Trame de la piste de `segment` atteinte quand `written` trames sont écrites.
@@ -238,6 +279,12 @@ pub(super) struct OutputThread {
     /// Dernière lecture demandée au décodage (entrée, trame) : rejouée si la file change
     /// avant qu'on l'entende.
     last_start: Option<(QueueItemId, u64)>,
+    /// Boucles posées, par entrée de la file.
+    loops: HashMap<QueueItemId, LoopRange>,
+    cursor: Option<Cursor>,
+    cuts: Vec<Cut>,
+    /// Dernier retour au début noté (lecture, rang) : une seule fois chacun.
+    last_jump: Option<(u64, u64)>,
     /// Silence DoP d'amorce à écrire avant la prochaine musique.
     need_preroll: bool,
     /// Déplacement demandé avant le premier bloc (juste après la lecture).
@@ -314,6 +361,10 @@ impl OutputThread {
             offset: 0,
             quiet_item: None,
             last_start: None,
+            loops: HashMap::new(),
+            cursor: None,
+            cuts: Vec::new(),
+            last_jump: None,
             need_preroll: false,
             pending_seek: None,
             volume,
@@ -487,6 +538,7 @@ impl OutputThread {
                 });
             }
             PlayerCommand::SetSpeed(speed) => self.set_speed(speed),
+            PlayerCommand::SetLoop { item, range } => self.set_loop(item, range)?,
             PlayerCommand::ReleaseOutput => {
                 if !self.active {
                     self.end_idle();
@@ -497,6 +549,184 @@ impl OutputThread {
             PlayerCommand::Shutdown => {}
         }
         Ok(())
+    }
+
+    /// Boucle posée, déplacée ou retirée (`None`) sur l'entrée `item`.
+    fn set_loop(&mut self, item: QueueItemId, range: Option<LoopRange>) -> io::Result<()> {
+        {
+            let queue = lock(&self.queue);
+            self.loops.retain(|id, _| queue.index_of(*id).is_some());
+        }
+        let before = self.loops.get(&item).copied();
+        if before == range {
+            return Ok(());
+        }
+        match range {
+            Some(range) => self.loops.insert(item, range),
+            None => self.loops.remove(&item),
+        };
+        self.publish(|status| {
+            if status.item == Some(item) {
+                status.loop_range = range;
+            }
+        });
+        let later = DecodeCommand::SetLoop { item, range, place: LoopPlace::Unheard };
+        // Rien ne joue, ou une autre lecture arrive : elle prendra la boucle en partant.
+        let leaving = matches!(&self.quiesce, Quiesce::Fading(action) | Quiesce::Draining { action, .. } if *action != Deferred::Pause);
+        if !self.active || leaving {
+            self.send(later);
+            return Ok(());
+        }
+        // En pause sur une sortie vidée ou rendue : la reprise partira de la bonne place.
+        if let Some((waiting, frame, rate)) = self.resume_at {
+            self.send(later);
+            if let Some(start) = range.filter(|_| waiting == item).and_then(|range| passed(range, frame as f64 / f64::from(rate))) {
+                self.resume_at = Some((item, (start * f64::from(rate)).round() as u64, rate));
+                self.publish(|status| status.position_seconds = start);
+                self.returned(item, start);
+            }
+            return Ok(());
+        }
+        let Some(cursor) = self.cursor.as_ref() else {
+            self.send(later);
+            return self.loop_before_sound(item);
+        };
+        if cursor.track.live {
+            self.send(later);
+            return Ok(());
+        }
+        let track = Arc::clone(&cursor.track);
+        let (rank, frame) = (cursor.rank, cursor.frame);
+        if matches!(self.quiesce, Quiesce::None)
+            && let Some(target) = self.loop_restart(item, range, before)
+        {
+            self.send(later);
+            self.restart_at(item, target, track.spec.sample_rate)?;
+            if let Some(start) = range.map(|range| range.start).filter(|_| track.loop_frames(range).is_some_and(|(start, _)| start == target)) {
+                self.returned(item, start);
+            }
+            return Ok(());
+        }
+        self.epoch += 1;
+        let (epoch, keep) = (self.epoch, track.id);
+        self.keep = Some(keep);
+        if track.item != item {
+            self.send(DecodeCommand::SetLoop { item, range, place: LoopPlace::After { epoch, keep } });
+            return Ok(());
+        }
+        // L'ancien et le nouveau chemin sont les mêmes jusqu'à la première fin rencontrée.
+        let end = track.total_frames.unwrap_or(u64::MAX);
+        let stop = |range: Option<LoopRange>| track.loop_frames(range).and_then(|(_, end)| end).filter(|&end| frame < end).unwrap_or(end);
+        let mut split = stop(before).min(stop(range));
+        if before.is_none()
+            && let Some(fade) = self.crossfade_start(&track)
+        {
+            split = split.min(fade);
+        }
+        // 100 ms de moins : les filtres ont lu un peu au-delà. Une trame DoP compte 16 bits.
+        let mut kept = split.saturating_sub(frame).saturating_sub(u64::from(track.spec.sample_rate) / 10);
+        if track.spec.format == SampleFormat::Dsd {
+            kept &= !15;
+        }
+        let cut = rank.saturating_add(kept);
+        self.cuts.push(Cut { epoch, instance: keep, rank: cut });
+        if let Some(mut chunk) = self.chunk.take() {
+            self.clip(&mut chunk);
+            self.chunk = Some(chunk);
+        }
+        self.send(DecodeCommand::SetLoop { item, range, place: LoopPlace::Written { epoch, instance: keep, cut, frame: frame.saturating_add(kept) } });
+        Ok(())
+    }
+
+    /// Annonce un retour à A demandé par la pose de la boucle, sans attendre B.
+    fn returned(&self, item: QueueItemId, position_seconds: f64) {
+        let path = lock(&self.queue).items.iter().find(|entry| entry.id == item).map(|entry| entry.path.clone());
+        if let Some(path) = path {
+            self.events.publish(PlayerEvent::Looped { item, path, position_seconds });
+        }
+    }
+
+    /// Boucle changée avant le premier son : la lecture demandée repart avec elle.
+    fn loop_before_sound(&mut self, item: QueueItemId) -> io::Result<()> {
+        let Some((asked, frame)) = self.last_start.filter(|(asked, _)| *asked == item && self.timeline.segments.is_empty()) else { return Ok(()) };
+        let (seek, paused, heard) = (self.pending_seek, self.paused, self.quiet_item == Some(item));
+        self.execute(Deferred::Start { item: asked, frame, heard })?;
+        self.pending_seek = seek;
+        if paused {
+            self.paused = true;
+            self.publish(|status| status.state = PlaybackState::Paused);
+        }
+        Ok(())
+    }
+
+    /// Trame d'où reprendre `item` quand sa nouvelle boucle ne peut pas suivre son cours : la
+    /// fin vient d'être passée, ou ce qui la suit est déjà dans la carte.
+    fn loop_restart(&self, item: QueueItemId, range: Option<LoopRange>, before: Option<LoopRange>) -> Option<u64> {
+        let range = range?;
+        let written = self.cursor.as_ref()?;
+        let played = self.played_frames();
+        let (heard, direct) = self.timeline.heard(played)?;
+        let track = &heard.track;
+        if track.item != item {
+            return None;
+        }
+        let (start, end) = track.loop_frames(Some(range))?;
+        let frame = self.timeline.frame_at(heard, played);
+        let rate = f64::from(track.spec.sample_rate.max(1));
+        if passed(range, frame as f64 / rate).is_some() {
+            return Some(start);
+        }
+        let next_track = track.id != written.track.id;
+        let crossed = direct && end.is_some_and(|end| frame < end && end <= written.frame);
+        let fading = before.is_none() && self.crossfade_start(track).is_some_and(|start| start < written.frame);
+        (next_track || crossed || fading).then_some(frame)
+    }
+
+    /// Début du fondu enchaîné vers la piste suivante.
+    fn crossfade_start(&self, track: &TrackInfo) -> Option<u64> {
+        let fade = self.options.crossfade.filter(|_| track.spec.format != SampleFormat::Dsd)?;
+        let length = u64::from(fade.duration_ms) * u64::from(track.spec.sample_rate) / 1000;
+        Some(track.total_frames?.saturating_sub(length))
+    }
+
+    /// Reprend `item` à `frame` avec sa nouvelle boucle ; en pause, à la reprise.
+    fn restart_at(&mut self, item: QueueItemId, frame: u64, rate: u32) -> io::Result<()> {
+        if self.paused {
+            let generation = self.next_generation();
+            self.send(DecodeCommand::Stop { generation });
+            self.timeline.segments.clear();
+            self.last_start = Some((item, frame));
+            self.resume_at = Some((item, frame, rate));
+        } else {
+            self.request(Deferred::Start { item, frame, heard: true })?;
+        }
+        self.publish(|status| status.position_seconds = frame as f64 / f64::from(rate.max(1)));
+        Ok(())
+    }
+
+    /// Raccourcit un bloc décodé avant un changement de boucle ; faux s'il ne reste rien.
+    fn clip(&self, chunk: &mut SampleChunk) -> bool {
+        let instance = chunk.track.as_ref().map(|track| track.id);
+        let limit = self.cuts.iter().filter(|cut| chunk.epoch < cut.epoch && Some(cut.instance) == instance).map(|cut| cut.rank).min();
+        let Some(limit) = limit else { return true };
+        chunk.frames = chunk.frames.min(limit.saturating_sub(chunk.first) as usize);
+        chunk.frames > 0
+    }
+
+    /// Note les retours au début de la boucle parmi les trames `from..=to` du bloc courant ;
+    /// `written` : trames écrites quand `from` a été atteinte.
+    fn note_jumps(&mut self, from: usize, to: usize, written: u64) {
+        let Some(chunk) = self.chunk.as_ref().filter(|chunk| !chunk.jumps.is_empty()) else { return };
+        let Some(track) = chunk.track.as_ref() else { return };
+        let speed = self.segment_speed(track);
+        for &(at, frame) in chunk.jumps.iter().filter(|(at, _)| (from..=to).contains(at)) {
+            let mark = Some((track.id, chunk.first + at as u64));
+            if std::mem::replace(&mut self.last_jump, mark) == mark {
+                continue;
+            }
+            let start_written = if at == to { self.timeline.written } else { written + (at - from) as u64 };
+            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written, base_frame: frame, speed, looped: true });
+        }
     }
 
     /// Nouvelle vitesse. Entre deux vitesses étirées, le son continue sans raccord ; une
@@ -552,7 +782,7 @@ impl OutputThread {
             }
             return;
         }
-        let split = Segment { track: Arc::clone(&back.track), start_written: written, base_frame: self.timeline.frame_at(back, written), speed: segment_speed };
+        let split = Segment { track: Arc::clone(&back.track), start_written: written, base_frame: self.timeline.frame_at(back, written), speed: segment_speed, looped: false };
         self.timeline.segments.push_back(split);
     }
 
@@ -720,6 +950,7 @@ impl OutputThread {
         let keep = segment.track.id;
         self.epoch += 1;
         self.keep = Some(keep);
+        self.cursor.take_if(|cursor| cursor.track.id != keep);
         // Bloc d'une autre lecture déjà en main : à jeter aussi.
         if self.chunk.as_ref().and_then(|chunk| chunk.track.as_ref()).is_some_and(|track| track.id != keep)
             && let Some(chunk) = self.chunk.take()
@@ -734,6 +965,8 @@ impl OutputThread {
         self.generation += 1;
         self.keep = None;
         self.starved = None;
+        self.cursor = None;
+        self.cuts.clear();
         if let Some(chunk) = self.chunk.take() {
             self.recycle(chunk);
         }
@@ -741,11 +974,17 @@ impl OutputThread {
         self.generation
     }
 
-    /// Trame entendue de la piste en tête de la chronologie.
+    /// Trames jouées par la sortie depuis son dernier vidage.
+    fn played_frames(&self) -> u64 {
+        self.output.as_ref().and_then(|output| output.played_frames().ok()).unwrap_or(0) * self.timeline.ratio.max(1)
+    }
+
+    /// Trame entendue de la piste en tête de la chronologie, tours de boucle compris.
     fn heard_frame(&self) -> u64 {
-        let Some(segment) = self.timeline.segments.front() else { return 0 };
-        let played = self.output.as_ref().and_then(|output| output.played_frames().ok()).unwrap_or(0) * self.timeline.ratio.max(1);
-        self.timeline.frame_at(segment, played)
+        let Some(front) = self.timeline.segments.front() else { return 0 };
+        let played = self.played_frames();
+        let current = self.timeline.segments.iter().take_while(|segment| segment.track.id == front.track.id && segment.start_written <= played).last();
+        self.timeline.frame_at(current.unwrap_or(front), played)
     }
 
     fn recycle(&mut self, chunk: SampleChunk) {
@@ -898,7 +1137,7 @@ impl OutputThread {
             return if self.hard_paused { Ok(()) } else { self.write_silence() };
         }
         if self.chunk.is_none() {
-            let Some(chunk) = self.filled.pop() else {
+            let Some(mut chunk) = self.filled.pop() else {
                 if matches!(self.quiesce, Quiesce::Fading(_)) {
                     // Plus rien à faire décroître : le silence suffit.
                     self.finish_fade();
@@ -915,7 +1154,7 @@ impl OutputThread {
             let _ = self.ring.queued_micros.try_update(Ordering::AcqRel, Ordering::Acquire, |value| Some(value.saturating_sub(duration)));
             self.ring.wake_decoder();
             let stale_epoch = chunk.epoch != self.epoch && chunk.track.as_ref().map(|track| track.id) != self.keep;
-            if chunk.generation != self.generation || stale_epoch {
+            if chunk.generation != self.generation || stale_epoch || (chunk.kind == ChunkKind::Audio && !self.clip(&mut chunk)) {
                 self.recycle(chunk);
                 return Ok(());
             }
@@ -942,6 +1181,7 @@ impl OutputThread {
             if let Some(tags) = &chunk.tags {
                 self.timeline.tags.push_back((self.timeline.written, track, Arc::clone(tags)));
             }
+            self.cursor = Cursor::new(&chunk, 0);
             self.chunk = Some(chunk);
             self.offset = 0;
         }
@@ -953,7 +1193,11 @@ impl OutputThread {
                 return self.write_silence_frames(frames);
             }
         }
+        let (from, written) = (self.offset, self.timeline.written);
+        self.note_jumps(from, from, written);
         self.write_audio()?;
+        self.note_jumps(from, self.offset, written);
+        self.cursor = self.chunk.as_ref().and_then(|chunk| Cursor::new(chunk, self.offset));
         self.finish_speed_fade();
         if matches!(self.quiesce, Quiesce::Fading(_)) && self.ramp.is_none() {
             self.finish_fade();
@@ -1015,7 +1259,9 @@ impl OutputThread {
             ramp.total = ((spec.sample_rate * ramp.millis / 1000) as usize).max(1);
         }
         // Étirement : le gain s'applique au son étiré, la rampe ne borne pas le morceau source.
-        let ramp_left = if stretching { usize::MAX } else { self.ramp.map_or(usize::MAX, |ramp| ramp.total - ramp.elapsed).max(1) };
+        // Il s'arrête aussi au retour au début de la boucle, pour en noter la place.
+        let next_jump = chunk.jumps.iter().map(|&(at, _)| at).find(|&at| at > self.offset).map_or(usize::MAX, |at| at - self.offset);
+        let ramp_left = if stretching { next_jump } else { self.ramp.map_or(usize::MAX, |ramp| ramp.total - ramp.elapsed).max(1) };
         let count = remaining.min(GAIN_BLOCK).min(ramp_left);
         let bits = if let SampleFormat::Int { bits } = spec.format { bits } else { 32 };
         let channels = usize::from(spec.channels);
@@ -1249,13 +1495,13 @@ impl OutputThread {
         if new_track {
             let gapless = reuse && !self.timeline.segments.is_empty();
             let speed = self.segment_speed(track);
-            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written: self.timeline.written, base_frame: chunk.start_frame, speed });
+            self.timeline.segments.push_back(Segment { track: Arc::clone(track), start_written: self.timeline.written, base_frame: chunk.start_frame, speed, looped: false });
             let quiet = self.quiet_item.take() == Some(track.item);
             if !gapless {
                 lock(&self.queue).current = Some(track.item);
                 let hardware = self.output.as_ref().map(|output| output.format().clone());
                 let (item, path, spec, chain) = (track.item, track.path.clone(), track.spec, self.heard_chain(track));
-                let duration = track.duration_seconds();
+                let (duration, loop_range) = (track.duration_seconds(), self.loops.get(&item).copied());
                 // Statut d'abord : qui reçoit l'annonce y trouve déjà la piste.
                 let announced = hardware.clone();
                 self.publish(|status| {
@@ -1268,6 +1514,7 @@ impl OutputThread {
                     status.duration_seconds = duration;
                     status.position_seconds = chunk.start_frame as f64 / f64::from(spec.sample_rate.max(1));
                     status.stream_tags = None;
+                    status.loop_range = loop_range;
                 });
                 if let (Some(hardware), false) = (announced, quiet) {
                     self.emit(PlayerEvent::TrackStarted { item: track.item, path: track.path.clone(), hardware, gapless: false });
@@ -1496,10 +1743,15 @@ impl OutputThread {
         let sampled_at = Instant::now();
         let latency = output.latency_frames()?;
         let played = played_hardware * self.timeline.ratio.max(1);
+        let mut looped = Vec::new();
         while self.timeline.segments.len() > 1 && self.timeline.segments.get(1).is_some_and(|next| played >= next.start_written) {
             let Some(finished) = self.timeline.segments.pop_front() else { break };
-            // Même piste, autre vitesse : rien à annoncer.
-            if self.timeline.segments.front().is_some_and(|next| next.track.id == finished.track.id) {
+            // Même piste : autre vitesse (rien à annoncer), ou retour au début de la boucle.
+            if let Some(next) = self.timeline.segments.front().filter(|next| next.track.id == finished.track.id) {
+                if next.looped {
+                    let position_seconds = next.base_frame as f64 / f64::from(next.track.spec.sample_rate.max(1));
+                    looped.push(PlayerEvent::Looped { item: next.track.item, path: next.track.path.clone(), position_seconds });
+                }
                 continue;
             }
             self.events.publish(PlayerEvent::TrackEnded { item: finished.track.item, path: finished.track.path.clone() });
@@ -1513,6 +1765,7 @@ impl OutputThread {
         let frame = self.timeline.frame_at(segment, played);
         let (position, duration) = (frame as f64 / rate, segment.track.duration_seconds());
         let (item, path, spec, chain) = (segment.track.item, segment.track.path.clone(), segment.track.spec, self.heard_chain(&segment.track));
+        let loop_range = self.loops.get(&item).copied();
         let state = if self.paused { PlaybackState::Paused } else { PlaybackState::Playing };
         let buffered = self.ring.queued_micros.load(Ordering::Acquire) as f64 / 1e6;
         self.publish(|status| {
@@ -1523,6 +1776,7 @@ impl OutputThread {
                 status.chain = Some(chain);
                 status.duration_seconds = duration;
                 status.stream_tags = None;
+                status.loop_range = loop_range;
             }
             status.state = state;
             status.position_seconds = position;
@@ -1531,6 +1785,10 @@ impl OutputThread {
             status.latency_frames = latency;
             status.buffered_seconds = buffered;
         });
+        // Statut d'abord : qui reçoit l'annonce y trouve la nouvelle position.
+        for event in looped {
+            self.events.publish(event);
+        }
         while self.timeline.tags.front().is_some_and(|(written, ..)| played >= *written) {
             let Some((_, track, tags)) = self.timeline.tags.pop_front() else { break };
             let tags = Tags::clone(&tags);
@@ -1540,6 +1798,12 @@ impl OutputThread {
         }
         Ok(())
     }
+}
+
+/// Fin de la boucle passée depuis peu, à `heard` secondes : son début, où revenir.
+fn passed(range: LoopRange, heard: f64) -> Option<f64> {
+    let late = heard - range.end?;
+    (0.0..=JUST_PASSED).contains(&late).then_some(range.start)
 }
 
 /// Fréquences essayées quand la carte refuse `rate` en exclusif : multiples de la même
