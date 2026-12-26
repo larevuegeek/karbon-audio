@@ -223,3 +223,13 @@ fn rejects_blocks_without_entropy_data() {
     assert!(decoder.next_block().is_err());
 }
 
+/// Durée de bloc abîmée (karbon-audio #1) : le bloc est sauté, sans réserver des gigaoctets.
+#[test]
+fn skips_a_block_with_an_impossible_duration() {
+    let input = signal(2, 3000, 16);
+    let options = TestWavPack { block_samples: 1000, ..TestWavPack::default() };
+    let mut bytes = encode_wavpack(&options, &input);
+    bytes[20..24].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+    let mut decoder = open(&bytes).unwrap();
+    assert_eq!(decode_all(decoder.as_mut()).unwrap()[1], input[1][1000..]);
+}

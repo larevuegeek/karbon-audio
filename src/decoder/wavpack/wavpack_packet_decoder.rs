@@ -6,7 +6,7 @@
 
 use super::wavpack_frame_decoder::FrameDecoder;
 use crate::decoder::{AudioBlock, AudioSpec, PacketDecoder, invalid_data};
-use crate::source::format::wavpack::{BLOCK_HEADER_LEN, BlockHeader, FINAL_BLOCK, INITIAL_BLOCK, stream_info};
+use crate::source::format::wavpack::{BLOCK_HEADER_LEN, BlockHeader, FINAL_BLOCK, INITIAL_BLOCK, MAX_BLOCK_SAMPLES, stream_info};
 use std::io;
 
 pub(crate) struct WavPackPacketDecoder {
@@ -19,6 +19,9 @@ fn split_packet(version: u16, packet: &[u8]) -> io::Result<Vec<(BlockHeader, &[u
     let invalid = || invalid_data("Trame WavPack Matroska invalide");
     let (samples, mut rest) = packet.split_at_checked(4).ok_or_else(invalid)?;
     let block_samples = u32::from_le_bytes(samples.try_into().unwrap());
+    if block_samples >= MAX_BLOCK_SAMPLES {
+        return Err(invalid());
+    }
     let mut blocks = Vec::new();
     while rest.len() >= 8 {
         let flags = u32::from_le_bytes(rest[..4].try_into().unwrap());

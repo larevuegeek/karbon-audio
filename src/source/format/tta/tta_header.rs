@@ -11,6 +11,10 @@ pub(crate) const HEADER_LEN: usize = 22;
 pub(crate) const FORMAT_SIMPLE: u16 = 1;
 pub(crate) const FORMAT_ENCRYPTED: u16 = 2;
 
+/// Au-delà, l'en-tête est abîmé : il ferait réserver des gigaoctets à chaque trame.
+const MAX_CHANNELS: u16 = 16;
+const MAX_SAMPLE_RATE: u32 = 1_536_000;
+
 /// Caractéristiques du flux, communes au fichier natif et à Matroska.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TtaStream {
@@ -44,6 +48,9 @@ impl TtaStream {
     pub(crate) fn validate(&self) -> io::Result<()> {
         if self.channels == 0 || self.sample_rate == 0 || self.frame_length() == 0 {
             return Err(invalid_data("En-tête TTA invalide"));
+        }
+        if self.channels > MAX_CHANNELS || self.sample_rate > MAX_SAMPLE_RATE {
+            return Err(invalid_data("Canaux ou fréquence TTA invraisemblables"));
         }
         if !matches!(self.bits, 8 | 16 | 24) {
             return Err(unsupported("Profondeur TTA non prise en charge"));

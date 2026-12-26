@@ -111,3 +111,12 @@ fn decodes_matroska_frames_and_the_shorter_last_one() {
     let mut decoder = open(&bytes).unwrap();
     assert_eq!(decode_all(decoder.as_mut()).unwrap(), input);
 }
+
+/// Une trame trop petite pour sa durée est rendue muette, l'erreur suit.
+#[test]
+fn silences_a_frame_too_small_for_its_duration() {
+    let stream = TtaStream { channels: 2, bits: 16, sample_rate: RATE, total_samples: 2560 };
+    let mut decoder = super::tta_frame_decoder::TtaFrameDecoder::new(&stream);
+    assert!(decoder.decode(&[0; 100], 2560, None).is_err());
+    assert!(decoder.decode(&[0; 100], 2560, Some(2560)).is_err());
+}

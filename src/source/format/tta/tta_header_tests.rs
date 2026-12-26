@@ -57,3 +57,13 @@ fn detects_tta_files() {
     let analysis = read_audio_analysis_from(Cursor::new(bytes)).unwrap();
     assert_eq!((analysis.format, analysis.codec), (AudioFormatResult::Detected(AudioFileFormat::Tta), AudioCodec::Tta));
 }
+
+/// Champs abîmés (karbon-audio #1) : 28 930 canaux occupaient le décodeur une minute.
+#[test]
+fn rejects_impossible_channels_and_rates() {
+    for (channels, rate) in [(0x7102, 44_100), (17, 44_100), (2, 2_000_000)] {
+        let mut bytes = header(1, channels, 16, rate, 10);
+        bytes.extend([0; 16]);
+        assert_eq!(read_tta_header(&mut Cursor::new(bytes)).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+}

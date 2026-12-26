@@ -161,6 +161,11 @@ impl TtaFrameDecoder {
             return Err(invalid_data("Trame TTA trop courte"));
         }
         let samples = samples.min(self.frame_length);
+        // Un échantillon prend au moins un bit par canal : une trame trop petite est tronquée.
+        let capacity = frame.len() * 8 / self.states.len();
+        if last.unwrap_or(samples).min(samples) > capacity {
+            return Err(invalid_data("Trame TTA tronquée"));
+        }
         let (data, crc) = frame.split_at(frame.len() - 4);
         let crc_valid = crc32(data) == u32::from_le_bytes(crc.try_into().unwrap());
         for (state, plane) in self.states.iter_mut().zip(&mut self.planes) {
@@ -191,6 +196,9 @@ impl TtaFrameDecoder {
             }
             if last == Some(index + 1) && reader.remaining_bits() / 8 == 4 {
                 decoded = index + 1;
+                break;
+            }
+            if index % 1024 == 0 && reader.overrun() {
                 break;
             }
         }

@@ -6,6 +6,8 @@
 pub(crate) const BLOCK_HEADER_LEN: usize = 32;
 /// Plus grand bloc accepté (en-tête compris) : bien au-delà de ce qu'écrivent les encodeurs.
 pub(crate) const MAX_BLOCK_LEN: u32 = 1 << 24;
+/// Plus longue durée acceptée d'un bloc, comme libwavpack : au-delà, l'en-tête est abîmé.
+pub(crate) const MAX_BLOCK_SAMPLES: u32 = 0x3_0000;
 
 pub(crate) const BYTES_STORED: u32 = 0x3;
 pub(crate) const MONO_FLAG: u32 = 0x4;
@@ -69,6 +71,9 @@ impl BlockHeader {
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
         // La taille exclut l'identifiant et elle-même ; elle est toujours paire.
         if !(0x402..=0x410).contains(&version) || size < 24 || size % 2 == 1 || size > MAX_BLOCK_LEN - 8 {
+            return None;
+        }
+        if word(20) >= MAX_BLOCK_SAMPLES {
             return None;
         }
         let total_low = word(12);
@@ -158,14 +163,17 @@ pub(crate) enum StreamFormat {
 /// quand ni les drapeaux ni `ID_SAMPLE_RATE` ne donnent la fréquence (conteneur).
 pub(crate) fn stream_info(blocks: &[(BlockHeader, &[u8])], fallback_rate: Option<u32>) -> Option<StreamInfo> {
     let (first, first_data) = blocks.first()?;
-    let mut channels = blocks.iter().map(|(header, _)| header.channels()).sum::<u16>();
+    let mut channels = blocks.iter().fold(0u16, |sum, (header, _)| sum.saturating_add(header.channels()));
     let mut channel_mask = 0;
     let mut sample_rate = first.indexed_sample_rate().or(fallback_rate);
     let mut dsd_power = 0;
     for (id, content) in sub_blocks(first_data) {
         match id {
             ID_CHANNEL_INFO => {
-                if let Some((count, mask)) = channel_info(content) {
+                // Plus de 32 canaux que les blocs ne portent pas : sous-bloc abîmé.
+                if let Some((count, mask)) = channel_info(content)
+                    && count <= channels.max(32)
+                {
                     channels = count;
                     channel_mask = mask;
                 }
