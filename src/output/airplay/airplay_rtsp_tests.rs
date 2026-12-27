@@ -65,7 +65,7 @@ fn a_slow_device_never_blocks_the_sender() {
     worker.send("SET_PARAMETER", "text/parameters", Vec::new(), Some(("text/parameters", b"b")), false);
     assert!(started.elapsed() < Duration::from_millis(200), "l'envoi a attendu l'appareil");
     // FLUSH attend sa réponse, derrière la pochette lente.
-    worker.call("FLUSH", Vec::new(), Duration::from_secs(5)).unwrap();
+    worker.call("FLUSH", Vec::new(), None, Duration::from_secs(5)).unwrap();
     assert!(started.elapsed() >= Duration::from_millis(1400));
     drop(worker);
     assert_eq!(server.join().unwrap(), ["SET_PARAMETER", "SET_PARAMETER", "FLUSH"]);

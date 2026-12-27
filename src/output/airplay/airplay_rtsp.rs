@@ -126,7 +126,7 @@ enum Job {
     /// attente. `fatal` : un refus de l'appareil signale aussi la connexion perdue.
     Send { method: &'static str, uri: Option<&'static str>, key: String, headers: Vec<(&'static str, String)>, body: Option<(String, Vec<u8>)>, fatal: bool },
     /// La réponse est attendue par l'appelant.
-    Call { method: &'static str, headers: Vec<(&'static str, String)>, reply: mpsc::Sender<io::Result<()>> },
+    Call { method: &'static str, headers: Vec<(&'static str, String)>, body: Option<(&'static str, &'static [u8])>, reply: mpsc::Sender<io::Result<RtspResponse>> },
 }
 
 /// Fil qui parle à l'appareil : l'envoi du son n'attend jamais une réponse lente.
@@ -168,8 +168,8 @@ impl RtspWorker {
                                 *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
                             }
                         }
-                        Job::Call { method, headers, reply } => {
-                            let _ = reply.send(rtsp.request(method, None, &headers, None).map(drop));
+                        Job::Call { method, headers, body, reply } => {
+                            let _ = reply.send(rtsp.request(method, None, &headers, body));
                         }
                     }
                 }
@@ -188,10 +188,10 @@ impl RtspWorker {
     }
 
     /// Envoie une requête et attend sa réponse (au plus `timeout`).
-    pub(crate) fn call(&self, method: &'static str, headers: Vec<(&'static str, String)>, timeout: Duration) -> io::Result<()> {
+    pub(crate) fn call(&self, method: &'static str, headers: Vec<(&'static str, String)>, body: Option<(&'static str, &'static [u8])>, timeout: Duration) -> io::Result<RtspResponse> {
         let closed = || io::Error::new(io::ErrorKind::NotConnected, "connexion AirPlay fermée");
         let (reply, answer) = mpsc::channel();
-        self.jobs.as_ref().ok_or_else(closed)?.send(Job::Call { method, headers, reply }).map_err(|_| closed())?;
+        self.jobs.as_ref().ok_or_else(closed)?.send(Job::Call { method, headers, body, reply }).map_err(|_| closed())?;
         answer.recv_timeout(timeout).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{method} : pas de réponse")))?
     }
 

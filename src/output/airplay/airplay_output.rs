@@ -4,6 +4,7 @@
 use super::airplay_device::AirplayDevice;
 use super::airplay_failure::AirplayFailure;
 use super::airplay_session::{DisplayRequest, FEED_FRAMES, NowPlaying, SAMPLE_RATE, Session};
+use super::airplay_volume::DeviceVolume;
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::output::{AudioOutput, HardwareFormat, HardwareSample, OutputOptions, OutputState};
 use std::io;
@@ -22,12 +23,13 @@ pub struct AirplayTarget {
     session: Arc<Mutex<Option<Arc<Session>>>>,
     /// Dernière ouverture ratée.
     failure: Arc<Mutex<Option<AirplayFailure>>>,
+    volume: DeviceVolume,
     outputs: Arc<AtomicU64>,
 }
 
 impl AirplayTarget {
     pub fn new(device: AirplayDevice) -> Self {
-        Self { device, session: Arc::new(Mutex::new(None)), failure: Arc::new(Mutex::new(None)), outputs: Arc::new(AtomicU64::new(1)) }
+        Self { device, session: Arc::new(Mutex::new(None)), failure: Arc::new(Mutex::new(None)), volume: DeviceVolume::default(), outputs: Arc::new(AtomicU64::new(1)) }
     }
 
     pub fn device(&self) -> &AirplayDevice {
@@ -87,6 +89,18 @@ impl AirplayTarget {
         self.request_display(DisplayRequest { info: None, position_seconds });
     }
 
+    /// Volume de l'appareil lui-même (0 à 1), lu à l'ouverture de la session ; `None` avant, ou
+    /// si l'appareil ne le donne pas (reste alors le volume logiciel du lecteur).
+    pub fn volume(&self) -> Option<f32> {
+        self.volume.level()
+    }
+
+    /// Règle le volume de l'appareil ; le son transmis reste intact. Session fermée, le réglage
+    /// part à la prochaine ouverture. Faux si `volume` vaut `None` : rien n'est réglé.
+    pub fn set_volume(&self, volume: f32) -> bool {
+        self.volume.set(volume)
+    }
+
     /// Pourquoi l'appareil ne joue pas ; `None` tant que la session va bien. À lire quand le
     /// lecteur émet `PlayerEvent::Error`, pour un message dans la langue de l'application.
     pub fn failure(&self) -> Option<AirplayFailure> {
@@ -120,7 +134,7 @@ impl AirplayTarget {
         if let Some(old) = slot.take() {
             old.shutdown();
         }
-        let opened = Session::open(&self.device);
+        let opened = Session::open(&self.device, &self.volume);
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = opened.as_ref().err().map(AirplayFailure::of_opening);
         let session = opened?;
         *slot = Some(Arc::clone(&session));

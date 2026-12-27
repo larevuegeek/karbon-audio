@@ -9,6 +9,7 @@ use super::airplay_alac::{FRAMES_PER_PACKET, encode_stereo};
 use super::airplay_crypto::Cipher;
 use super::airplay_device::{AirplayDevice, AirplayDisplay, AirplayEncryption};
 use super::airplay_rtsp::{Rtsp, RtspWorker, transport_param};
+use super::airplay_volume::{DeviceVolume, parse_volume, volume_body};
 use crate::util::base64::base64_encode_unpadded;
 use crate::util::system_random::random_u64;
 use std::collections::VecDeque;
@@ -37,6 +38,8 @@ const HISTORY: usize = 512;
 const KEEPALIVE: Duration = Duration::from_secs(10);
 /// Attente maximale d'une réponse attendue (FLUSH, TEARDOWN).
 const RTSP_WAIT: Duration = Duration::from_secs(6);
+/// Un appareil qui ignore la question du volume ne retarde pas trop la lecture.
+const VOLUME_WAIT: Duration = Duration::from_secs(2);
 
 /// Ce que l'appareil affiche pendant la lecture.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -97,8 +100,9 @@ pub(crate) struct Session {
 
 impl Session {
     /// Ouvre la session avec l'appareil et lance l'envoi.
-    pub(crate) fn open(device: &AirplayDevice) -> io::Result<Arc<Self>> {
-        let connection = Connection::open(device)?;
+    pub(crate) fn open(device: &AirplayDevice, volume: &DeviceVolume) -> io::Result<Arc<Self>> {
+        let (connection, level) = Connection::open(device)?;
+        volume.opened(level);
         let session = Arc::new(Self {
             device: device.clone(),
             latency_frames: connection.latency,
@@ -119,7 +123,7 @@ impl Session {
             dead: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
-        let streamer = Streamer::new(connection, Arc::clone(&session), device.display);
+        let streamer = Streamer::new(connection, Arc::clone(&session), device.display, volume.clone());
         let thread = std::thread::Builder::new().name("karbon-airplay".into()).spawn(move || streamer.run())?;
         *session.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
         Ok(session)
@@ -181,7 +185,20 @@ impl Drop for Helpers {
 }
 
 impl Connection {
-    fn open(device: &AirplayDevice) -> io::Result<Self> {
+    /// Ouvre la connexion et lit le volume de l'appareil (`None` s'il ne le donne pas).
+    fn open(device: &AirplayDevice) -> io::Result<(Self, Option<f32>)> {
+        let connection = Self::handshake(device)?;
+        match connection.ask_volume() {
+            Ok(level) => Ok((connection, level)),
+            // Question sans réponse : cette connexion n'est plus fiable, une neuve sans la poser.
+            Err(_) => {
+                drop(connection);
+                Ok((Self::handshake(device)?, None))
+            }
+        }
+    }
+
+    fn handshake(device: &AirplayDevice) -> io::Result<Self> {
         let address = SocketAddr::new(device.ip.into(), device.port);
         let mut rtsp = Rtsp::connect(address)?;
         let local_ip = rtsp.local_ip()?;
@@ -239,10 +256,24 @@ impl Connection {
         })
     }
 
+    /// Volume actuel de l'appareil ; `None` s'il refuse de le donner, erreur s'il ne répond pas.
+    fn ask_volume(&self) -> io::Result<Option<f32>> {
+        match self.rtsp.call("GET_PARAMETER", Vec::new(), Some(("text/parameters", b"volume\r\n")), VOLUME_WAIT) {
+            Ok(answer) => Ok(parse_volume(&answer.body)),
+            Err(error) if error.kind() == io::ErrorKind::Other => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Règle le volume de l'appareil, sans attendre sa réponse.
+    fn set_volume(&self, level: f32) {
+        self.rtsp.send("SET_PARAMETER", "volume", Vec::new(), Some(("text/parameters", volume_body(level).as_bytes())), false);
+    }
+
     /// L'appareil jette ce qu'il a en tampon ; la suite reprend à `sequence`/`head`.
     fn flush(&mut self) -> io::Result<()> {
         let rtp_info = format!("seq={};rtptime={}", self.sequence, self.head as u32);
-        self.rtsp.call("FLUSH", vec![("RTP-Info", rtp_info)], RTSP_WAIT)
+        self.rtsp.call("FLUSH", vec![("RTP-Info", rtp_info)], None, RTSP_WAIT).map(drop)
     }
 
     /// Infos d'affichage, sans attendre l'appareil ; un refus n'interrompt pas la lecture.
@@ -256,7 +287,7 @@ impl Connection {
     }
 
     fn teardown(&self) {
-        let _ = self.rtsp.call("TEARDOWN", Vec::new(), RTSP_WAIT);
+        let _ = self.rtsp.call("TEARDOWN", Vec::new(), None, RTSP_WAIT);
     }
 
     /// Paquet de synchro : la trame `now_ts` correspond à notre horloge actuelle.
@@ -283,6 +314,7 @@ struct Streamer {
     connection: Connection,
     session: Arc<Session>,
     display: AirplayDisplay,
+    volume: DeviceVolume,
     info: Option<NowPlaying>,
     /// (horodatage, instant) d'ancrage de l'horloge RTP.
     anchor: (u64, Instant),
@@ -299,7 +331,7 @@ struct Streamer {
 }
 
 impl Streamer {
-    fn new(connection: Connection, session: Arc<Session>, display: AirplayDisplay) -> Self {
+    fn new(connection: Connection, session: Arc<Session>, display: AirplayDisplay, volume: DeviceVolume) -> Self {
         let now = Instant::now();
         Self {
             anchor: (connection.head, now),
@@ -307,6 +339,7 @@ impl Streamer {
             connection,
             session,
             display,
+            volume,
             info: None,
             flushed: true,
             marker: true,
@@ -399,6 +432,9 @@ impl Streamer {
         }
         let display = feed.display.take();
         drop(feed);
+        if let Some(level) = self.volume.take_wanted() {
+            self.connection.set_volume(level);
+        }
         if let Some(display) = display {
             self.request_display(display);
         }

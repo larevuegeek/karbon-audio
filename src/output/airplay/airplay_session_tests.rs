@@ -26,6 +26,14 @@ struct Packet {
     samples: Vec<i16>,
 }
 
+/// Réaction du faux appareil quand on lui demande son volume.
+#[derive(Clone, Copy, PartialEq)]
+enum OnVolume {
+    Gives(&'static str),
+    Refuses,
+    Ignores,
+}
+
 /// Faux appareil AirPlay : RTSP sur TCP, audio sur UDP, trames ALAC relues.
 struct FakeDevice {
     device: AirplayDevice,
@@ -41,8 +49,12 @@ impl Drop for FakeDevice {
 }
 
 impl FakeDevice {
-    /// `hang_up` : la connexion est coupée juste après RECORD.
+    /// `hang_up` : la connexion est coupée une fois la session ouverte.
     fn start(hang_up: bool) -> Self {
+        Self::with_volume(hang_up, OnVolume::Gives("volume: -15.000000\r\n"))
+    }
+
+    fn with_volume(hang_up: bool, on_volume: OnVolume) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let audio = UdpSocket::bind("127.0.0.1:0").unwrap();
         audio.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
@@ -62,8 +74,7 @@ impl FakeDevice {
         };
 
         let log = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            let Ok((stream, _)) = listener.accept() else { return };
+        let serve = move |stream: std::net::TcpStream| {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut out = stream;
             loop {
@@ -95,13 +106,25 @@ impl FakeDevice {
                 };
                 let method = request.method.clone();
                 log.lock().unwrap().push(Request { body, ..request });
-                if out.write_all(format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n{extra}Content-Length: 0\r\n\r\n").as_bytes()).is_err() {
+                let (status, answer) = match on_volume {
+                    _ if method != "GET_PARAMETER" => ("200 OK", ""),
+                    OnVolume::Gives(answer) => ("200 OK", answer),
+                    OnVolume::Refuses => ("501 Not Implemented", ""),
+                    OnVolume::Ignores => continue,
+                };
+                if out.write_all(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{extra}Content-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes()).is_err() {
                     return;
                 }
-                if hang_up && method == "RECORD" {
+                if hang_up && method == "GET_PARAMETER" {
                     let _ = out.shutdown(std::net::Shutdown::Both);
                     return;
                 }
+            }
+        };
+        std::thread::spawn(move || {
+            // Une question restée sans réponse amène une seconde connexion.
+            for stream in listener.incoming().take(if on_volume == OnVolume::Ignores { 2 } else { 1 }) {
+                serve(stream.unwrap());
             }
         });
 
@@ -282,7 +305,7 @@ fn now_playing_reaches_the_device() {
     target.set_now_playing(info, 12.0);
     assert!(wait_for(Duration::from_secs(3), || fake.count("SET_PARAMETER") == 3));
     let requests = fake.requests.lock().unwrap();
-    let body = |content_type: &str| requests.iter().find(|request| request.header("Content-Type") == Some(content_type)).map(|request| request.body.clone()).unwrap();
+    let body = |content_type: &str| requests.iter().find(|request| request.method == "SET_PARAMETER" && request.header("Content-Type") == Some(content_type)).map(|request| request.body.clone()).unwrap();
     let dmap = body("application/x-dmap-tagged");
     assert_eq!(&dmap[..4], b"mlit");
     for text in [&b"minm\0\0\0\x05Titre"[..], b"asar\0\0\0\x07Artiste", b"asal\0\0\0\x05Album"] {
@@ -296,6 +319,40 @@ fn now_playing_reaches_the_device() {
     drop(requests);
     drop(output);
     target.close();
+}
+
+#[test]
+fn the_volume_is_the_device_s_own() {
+    let fake = FakeDevice::start(false);
+    let target = AirplayTarget::new(fake.device.clone());
+    assert_eq!((target.volume(), target.set_volume(0.8)), (None, false), "inconnu avant l'ouverture");
+    let output = target.open(spec(2, SampleFormat::Int { bits: 16 }), &OutputOptions::default()).unwrap();
+    assert_eq!(target.volume(), Some(0.5));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(fake.count("SET_PARAMETER"), 0, "l'appareil garde son volume");
+
+    assert!(target.set_volume(0.8));
+    assert_eq!(target.volume(), Some(0.8));
+    assert!(wait_for(Duration::from_secs(3), || fake.count("SET_PARAMETER") == 1));
+    let sent = fake.requests.lock().unwrap().iter().find(|request| request.method == "SET_PARAMETER").map(|request| request.body.clone());
+    assert_eq!(sent.as_deref(), Some(&b"volume: -6.000000\r\n"[..]));
+    drop(output);
+    target.close();
+}
+
+#[test]
+fn a_device_that_hides_its_volume_still_plays() {
+    for (on_volume, sessions) in [(OnVolume::Refuses, 1), (OnVolume::Gives(""), 1), (OnVolume::Ignores, 2)] {
+        let fake = FakeDevice::with_volume(false, on_volume);
+        let target = AirplayTarget::new(fake.device.clone());
+        let mut output = target.open(spec(2, SampleFormat::Int { bits: 16 }), &OutputOptions::default()).unwrap();
+        assert_eq!((target.volume(), target.set_volume(0.8)), (None, false));
+        write_int(output.as_mut(), &ramp(FRAMES_PER_PACKET * 2));
+        assert!(wait_for(Duration::from_secs(3), || fake.packet_count() >= 2));
+        assert_eq!((fake.count("RECORD"), fake.count("GET_PARAMETER")), (sessions, 1));
+        drop(output);
+        target.close();
+    }
 }
 
 #[test]

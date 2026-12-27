@@ -8,6 +8,7 @@ mod airplay_mdns;
 mod airplay_output;
 mod airplay_rtsp;
 mod airplay_session;
+mod airplay_volume;
 
 pub use airplay_device::{AirplayDevice, AirplayDisplay, AirplayEncryption, discover_airplay_devices, discover_airplay_devices_on};
 pub use airplay_failure::AirplayFailure;

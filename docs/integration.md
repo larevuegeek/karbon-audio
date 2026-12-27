@@ -452,6 +452,7 @@ target.close();   // changement de sortie : fin de session tout de suite
 
 - **Découverte.** `discover_airplay_devices_on(attente, &[ip])` interroge des interfaces précises (plusieurs cartes réseau, VPN). Les appareils protégés par mot de passe, ou qui ne prennent pas l'ALAC sur UDP, sont écartés.
 - **Session.** Les clones d'un `AirplayTarget` partagent la même session : elle reste ouverte d'une piste à l'autre (silence entre deux pistes) et se ferme seule après 30 s sans lecture.
+- **Volume.** `target.volume()` et `target.set_volume(0.0..=1.0)` lisent et règlent le volume de l'appareil lui-même ; le son part intact. À l'ouverture, l'appareil garde le sien : rien ne se met à fond. `None` tant que rien n'a joué, ou si l'appareil ne le donne pas : reste `player.set_volume()`, le volume logiciel.
 - **Latence.** Environ 2 s entre l'écriture et l'écoute : `played_frames` suit ce que l'appareil joue, la position du lecteur aussi.
 - **Coupure.** Un appareil perdu fait échouer l'écriture (`ConnectionAborted`, avec son nom) dès la requête suivante (pause, affichage, ou maintien de connexion toutes les 10 s) : le lecteur s'arrête et émet `PlayerEvent::Error` avec ce message.
 - **Cause.** `target.failure()` dit pourquoi l'appareil ne joue pas, de quoi afficher un message traduit : `Unreachable`, `Busy` (pris par un autre émetteur), `PasswordRequired`, `Refused` ou `Lost` (coupé pendant la lecture).
