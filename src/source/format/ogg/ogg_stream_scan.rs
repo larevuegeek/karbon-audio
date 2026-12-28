@@ -8,6 +8,8 @@ use std::io;
 
 /// Au-delà, les pages BOS supplémentaires sont ignorées.
 const MAX_STREAMS: usize = 256;
+/// Au-delà, les maillons suivants sont ignorés.
+const MAX_LINKS: usize = 4096;
 /// Fenêtre de la recherche arrière : contient toujours au moins une page entière.
 const END_WINDOW: u64 = 2 * OGG_PAGE_MAX_LEN as u64;
 /// Recherche arrière bornée : au-delà (long maillon chaîné d'un autre flux), durée inconnue.
@@ -94,6 +96,55 @@ pub(crate) fn read_ogg_last_granule(
             return Ok(found);
         }
         end = start;
+    }
+    Ok(None)
+}
+
+/// Débuts des maillons d'un fichier chaîné (enregistrement d'une radio, fichiers mis bout à bout) :
+/// un seul, 0, pour un fichier ordinaire. Quelques lectures par maillon, jamais tout le fichier.
+pub(crate) fn read_ogg_links(reader: &mut OggReader) -> io::Result<Vec<u64>> {
+    let mut links = vec![0];
+    let last = last_serial(reader)?;
+    while links.len() < MAX_LINKS {
+        let start = read_ogg_stream_start(reader, links[links.len() - 1])?;
+        let serials: Vec<u32> = start.streams.iter().map(|stream| stream.serial).collect();
+        if last.is_none_or(|last| serials.contains(&last)) {
+            break;
+        }
+        let Some(next) = next_link(reader, &serials, start.data_offset)? else {
+            break;
+        };
+        links.push(next);
+    }
+    Ok(links)
+}
+
+/// Numéro de série de la dernière page.
+fn last_serial(reader: &mut OggReader) -> io::Result<Option<u32>> {
+    reader.reposition(reader.file_len().saturating_sub(END_WINDOW))?;
+    let mut last = None;
+    while let Some(page) = reader.next_page()? {
+        last = Some(page.header.serial);
+    }
+    Ok(last)
+}
+
+/// Première page BOS d'un autre maillon après `low`, page du maillon `serials`.
+fn next_link(reader: &mut OggReader, serials: &[u32], mut low: u64) -> io::Result<Option<u64>> {
+    let mut high = reader.file_len();
+    while high - low > END_WINDOW {
+        let middle = low + (high - low) / 2;
+        reader.reposition(middle)?;
+        match reader.next_page()? {
+            Some(page) if page.offset < high && serials.contains(&page.header.serial) => low = page.offset,
+            _ => high = middle,
+        }
+    }
+    reader.reposition(low)?;
+    while let Some(page) = reader.next_page()? {
+        if page.header.first && !serials.contains(&page.header.serial) {
+            return Ok(Some(page.offset));
+        }
     }
     Ok(None)
 }

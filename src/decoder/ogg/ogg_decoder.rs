@@ -24,10 +24,11 @@ use crate::source::codec::flac::{STREAM_INFO_LEN, parse_flac_stream_info};
 use crate::source::codec::speex::SpeexHeader;
 use crate::source::format::ogg::{
     OGG_NO_GRANULE, OGG_PROBE_CHUNK, OGG_STREAM_CHUNK, OggBosPage, OggPacketReader, OggPage, OggReader,
-    OggStreamEvent, completed_packets, read_ogg_last_granule, read_ogg_stream_start,
+    OggStreamEvent, completed_packets, read_ogg_last_granule, read_ogg_links, read_ogg_stream_start,
 };
 use crate::tags::Tags;
 use std::io;
+use std::sync::{Arc, Mutex};
 
 /// La dichotomie s'arrête sous cet écart ; le reste est parcouru page par page.
 /// Réduit en test pour exercer la dichotomie sur de petits fichiers.
@@ -78,13 +79,130 @@ struct StreamOrigin {
     last_granule: Option<u64>,
 }
 
-/// Ouvre le premier flux audio reconnu (numéro de série croissant, comme Symphonia). Un
-/// maillon chaîné termine la lecture.
+/// Ouvre le premier flux audio reconnu (numéro de série croissant, comme Symphonia). Les maillons
+/// d'un fichier chaîné se lisent à la suite, tant que leur format ne change pas.
 pub(crate) fn open_ogg_decoder(
     source: Box<dyn ReadSeek>,
     options: DecoderOptions,
 ) -> io::Result<Box<dyn AudioDecoder>> {
-    Ok(open_ogg_link(OggReader::new(source)?, 0, options)?)
+    let source = SharedSource(Arc::new(Mutex::new(source)));
+    let mut pages = OggReader::new(Box::new(source.clone()))?;
+    pages.set_chunk(OGG_PROBE_CHUNK);
+    // Un fichier abîmé reste lisible jusqu'où il l'était.
+    let links = read_ogg_links(&mut pages).unwrap_or_default();
+    pages.set_chunk(OGG_STREAM_CHUNK);
+    if links.len() < 2 {
+        return Ok(open_ogg_link(pages, 0, options)?);
+    }
+    Ok(Box::new(OggFileChain::open(source, &links, pages.file_len(), options)?))
+}
+
+/// Un fichier que chaque maillon rouvre à son tour.
+#[derive(Clone)]
+struct SharedSource(Arc<Mutex<Box<dyn ReadSeek>>>);
+
+impl SharedSource {
+    fn get(&self) -> std::sync::MutexGuard<'_, Box<dyn ReadSeek>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl io::Read for SharedSource {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.get().read(buffer)
+    }
+}
+
+impl io::Seek for SharedSource {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.get().seek(position)
+    }
+}
+
+/// Place d'un maillon dans le fichier, et premier échantillon qu'il rend.
+struct LinkSpan {
+    offset: u64,
+    end: u64,
+    first: u64,
+}
+
+/// Fichier Ogg chaîné : durée de tous ses maillons, déplacement dans celui qui convient.
+struct OggFileChain {
+    source: SharedSource,
+    spans: Vec<LinkSpan>,
+    current: usize,
+    link: Box<dyn OggLink>,
+    spec: AudioSpec,
+    total: u64,
+    options: DecoderOptions,
+}
+
+impl OggFileChain {
+    fn open(source: SharedSource, offsets: &[u64], file_len: u64, options: DecoderOptions) -> io::Result<Self> {
+        let ends = offsets.iter().skip(1).copied().chain([file_len]);
+        let (mut spans, mut total, mut first) = (Vec::new(), 0, None);
+        for (&offset, end) in offsets.iter().zip(ends) {
+            let link = match open_link_at(&source, offset, end, options) {
+                Ok(link) => link,
+                // Dernier morceau coupé dans ses en-têtes : ce qui précède se lit.
+                Err(_) if first.is_some() => break,
+                Err(error) => return Err(error),
+            };
+            if first.as_ref().is_some_and(|first: &Box<dyn OggLink>| first.spec() != link.spec()) {
+                break;
+            }
+            spans.push(LinkSpan { offset, end, first: total });
+            total += link.total_frames().unwrap_or(0);
+            first.get_or_insert(link);
+        }
+        let link = first.ok_or_else(|| invalid_data("Aucun maillon Ogg lisible"))?;
+        Ok(Self { source, spans, current: 0, spec: link.spec(), link, total, options })
+    }
+
+    fn enter(&mut self, index: usize) -> io::Result<()> {
+        let span = &self.spans[index];
+        self.link = open_link_at(&self.source, span.offset, span.end, self.options)?;
+        self.current = index;
+        Ok(())
+    }
+}
+
+fn open_link_at(source: &SharedSource, offset: u64, end: u64, options: DecoderOptions) -> io::Result<Box<dyn OggLink>> {
+    let mut pages = OggReader::new(Box::new(source.clone()))?;
+    pages.set_end(end);
+    open_ogg_link(pages, offset, options)
+}
+
+impl AudioDecoder for OggFileChain {
+    fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.total)
+    }
+
+    fn next_block(&mut self) -> io::Result<Option<AudioBlock<'_>>> {
+        loop {
+            if let Some(frames) = self.link.advance()? {
+                return Ok(Some(self.link.block(frames)));
+            }
+            if self.current + 1 >= self.spans.len() {
+                return Ok(None);
+            }
+            self.enter(self.current + 1)?;
+        }
+    }
+
+    fn seek(&mut self, frame: u64) -> io::Result<u64> {
+        let target = frame.min(self.total);
+        let index = self.spans.partition_point(|span| span.first <= target).max(1) - 1;
+        if index != self.current {
+            self.enter(index)?;
+        }
+        let first = self.spans[index].first;
+        Ok(first + self.link.seek(target - first)?)
+    }
 }
 
 /// Flux Ogg (radio, fichier en téléchargement) : la dernière page n'est pas cherchée, la

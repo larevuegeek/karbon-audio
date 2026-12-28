@@ -12,6 +12,6 @@ pub(crate) use ogg_packet_reader::{OggPacketReader, OggStreamEvent};
 pub(crate) use ogg_page::{OGG_NO_GRANULE, completed_packets};
 pub(crate) use ogg_reader::{OGG_PROBE_CHUNK, OGG_STREAM_CHUNK, OggPage, OggReader};
 pub(crate) use ogg_stream_scan::{
-    OggBosPage, read_ogg_last_granule, read_ogg_stream_start,
+    OggBosPage, read_ogg_last_granule, read_ogg_links, read_ogg_stream_start,
 };
 

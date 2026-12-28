@@ -54,8 +54,8 @@ pub struct MpegAudioDecoder {
     first: u64,
     end: Option<u64>,
     total: Option<u64>,
-    /// Durée déduite de la taille des données et du débit de la première trame, sans en-tête
-    /// Xing ni VBRI.
+    /// Durée mesurée, ou déduite de la taille des données et du débit de la première trame,
+    /// sans en-tête Xing ni VBRI juste.
     estimated: Option<u64>,
     /// Premier échantillon du flux de la prochaine trame lue.
     stream_position: u64,
@@ -121,9 +121,10 @@ impl MpegAudioDecoder {
                 .map(|frames| u64::from(frames) * samples_per_frame)),
         };
         let audio_bytes = reader.data_end().saturating_sub(audio_offset);
+        let measured = reader.measure().map(|measure| measure.samples());
         let by_bitrate = (header.bitrate > 0 && !reader.is_unbounded()).then(|| (u128::from(audio_bytes) * 8 * u128::from(header.sample_rate) / u128::from(header.bitrate)) as u64);
-        let estimated = total.or(by_bitrate);
-        let stream_samples = announced.or(info.vbri_frames.map(|frames| u64::from(frames) * samples_per_frame)).or(by_bitrate);
+        let estimated = total.or(measured.map(|samples| samples.saturating_sub(first))).or(by_bitrate);
+        let stream_samples = announced.or(info.vbri_frames.map(|frames| u64::from(frames) * samples_per_frame)).or(measured).or(by_bitrate);
         Ok(Self {
             frame: MpegFrameDecoder::new(&header),
             reader,
@@ -165,8 +166,11 @@ impl MpegAudioDecoder {
     /// Position estimée dans le fichier de l'échantillon `target` du flux.
     fn offset_of(&self, target: u64) -> Option<u64> {
         let (base, bytes) = self.audio_bytes()?;
+        if let Some(measure) = self.reader.measure() {
+            return Some(base + (measure.place(target) * bytes as f64) as u64);
+        }
         let percent = (target as f64 / self.stream_samples? as f64 * 100.0).clamp(0.0, 100.0);
-        let fraction = match &self.reader.info().xing_toc {
+        let fraction = match self.toc() {
             Some(toc) => toc_fraction(toc, percent),
             None => percent / 100.0,
         };
@@ -177,11 +181,20 @@ impl MpegAudioDecoder {
     fn sample_at(&self, offset: u64) -> Option<u64> {
         let (base, bytes) = self.audio_bytes()?;
         let fraction = (offset.saturating_sub(base) as f64 / bytes as f64).clamp(0.0, 1.0);
-        let percent = match &self.reader.info().xing_toc {
+        if let Some(measure) = self.reader.measure() {
+            return Some(measure.sample(fraction));
+        }
+        let percent = match self.toc() {
             Some(toc) => toc_percent(toc, fraction),
             None => fraction * 100.0,
         };
         Some((percent / 100.0 * self.stream_samples? as f64) as u64)
+    }
+
+    /// Table des positions. Au 1/256 du fichier près (14 s pour une heure) : inutile à débit constant.
+    fn toc(&self) -> Option<&[u8; 100]> {
+        let info = self.reader.info();
+        info.xing_toc.as_ref().filter(|_| !info.constant_bitrate)
     }
 
     /// Début et taille des données audio (flux de longueur connue).

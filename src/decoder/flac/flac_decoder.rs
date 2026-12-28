@@ -1,6 +1,7 @@
 //! Lecture d'un fichier FLAC natif : tampon de lecture, trames successives et déplacement.
 //! Une trame corrompue (CRC) est sautée après resynchronisation, comme le fait libFLAC.
 
+use super::flac_crc::crc16;
 use super::flac_frame::{FrameHeader, has_frame_sync};
 use super::flac_frame_decoder::FlacFrameDecoder;
 use crate::decoder::{AudioBlock, AudioDecoder, AudioSpec, ReadSeek};
@@ -18,6 +19,8 @@ const STREAM_CHUNK: usize = 1 << 20;
 const PROBE_CHUNK: usize = 64 << 10;
 /// La dichotomie s'arrête sous cet écart ; le reste est décodé linéairement.
 const BISECTION_STOP: u64 = 256 << 10;
+/// Fin du fichier où chercher la dernière trame.
+const LAST_FRAME_WINDOW: u64 = 256 << 10;
 
 pub struct FlacDecoder {
     source: Box<dyn ReadSeek>,
@@ -46,7 +49,10 @@ pub struct FlacDecoder {
 
 impl FlacDecoder {
     pub fn from_source(mut source: Box<dyn ReadSeek>) -> io::Result<Self> {
-        let metadata = read_flac_metadata(&mut source)?;
+        let mut metadata = read_flac_metadata(&mut source)?;
+        if let Some(total) = missing_total(&mut source, &metadata)? {
+            metadata.stream_info.total_samples = total;
+        }
         Self::with_metadata(source, metadata)
     }
 
@@ -284,6 +290,40 @@ impl FlacDecoder {
         }
         Ok(low)
     }
+}
+
+/// Longueur tue (encodage au fil de l'eau) ou impossible (données plus grosses que le même son sans
+/// compression) : celle que donne la dernière trame. `None` : l'en-tête est juste, ou rien trouvé.
+fn missing_total(source: &mut Box<dyn ReadSeek>, metadata: &FlacMetadata) -> io::Result<Option<u64>> {
+    let info = &metadata.stream_info;
+    let audio = metadata.file_len.saturating_sub(metadata.audio_offset);
+    let raw = info.total_samples.saturating_mul(u64::from(info.channels) * u64::from(info.bits_per_sample.div_ceil(8)));
+    if info.total_samples > 0 && audio <= raw.saturating_add(raw / 20 + PROBE_CHUNK as u64) {
+        return Ok(None);
+    }
+    let from = metadata.file_len.saturating_sub(LAST_FRAME_WINDOW).max(metadata.audio_offset);
+    source.seek(SeekFrom::Start(from))?;
+    let mut tail = Vec::new();
+    std::io::Read::take(&mut *source, LAST_FRAME_WINDOW).read_to_end(&mut tail)?;
+    // Blocs fixes : 0 annonce une taille de 65 536.
+    let block = if info.max_block_size == 0 { 1 << 16 } else { u64::from(info.max_block_size) };
+    let mut frames: Vec<(usize, u64, u64)> = Vec::new();
+    for at in 0..tail.len() {
+        if !has_frame_sync(&tail[at..]) {
+            continue;
+        }
+        let Ok(header) = parse_frame_header(&tail[at..]) else { continue };
+        if header.sample_rate.is_some_and(|rate| rate != info.sample_rate) || header.channels.channels() != u16::from(info.channels) {
+            continue;
+        }
+        let first = if header.variable_block_size { header.number } else { header.number * block };
+        frames.push((at, first, first + u64::from(header.block_size)));
+    }
+    // Vraie trame : elle prolonge une précédente, ou son CRC-16 tombe juste en fin de fichier.
+    let last = frames.iter().rev().find(|&&(at, first, _)| {
+        frames.iter().any(|&(before, _, end)| before < at && end == first) || crc16(&tail[at..]) == 0
+    });
+    Ok(last.map(|&(_, _, end)| end).filter(|&end| end > info.total_samples))
 }
 
 impl AudioDecoder for FlacDecoder {

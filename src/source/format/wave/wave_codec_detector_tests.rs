@@ -307,3 +307,14 @@ fn recognises_microsoft_and_ima_adpcm() {
         assert_eq!(read_audio_analysis_from(Cursor::new(bytes)).unwrap().codec, AudioCodec::Adpcm);
     }
 }
+
+/// Tailles jamais écrites (enregistrement au fil de l'eau) : 0 partout, tout le son est lu.
+#[test]
+fn a_streamed_wave_with_empty_sizes_is_recognized_and_whole() {
+    use crate::source::format::wave::read_wave_layout;
+    let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data\0\0\0\0".to_vec();
+    let detected = crate::source::format::wave::detect_wave_format(&bytes);
+    assert!(matches!(detected, crate::source::format::AudioFormatResult::Detected(_)));
+    bytes.resize(44 + 400, 1);
+    assert_eq!(read_wave_layout(&mut std::io::Cursor::new(bytes)).unwrap().data_len, 400);
+}

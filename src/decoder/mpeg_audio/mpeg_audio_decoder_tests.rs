@@ -612,6 +612,25 @@ fn a_far_seek_follows_the_xing_table_of_a_variable_bitrate_file() {
     assert!(end.abs_diff(frames as u64 * 1152) <= 30 * 1152, "{end}");
 }
 
+/// Débit constant (« Info ») : le saut ne dépend pas de la table, trop grossière sur un long fichier.
+#[test]
+fn a_far_seek_in_a_constant_file_ignores_the_rough_table() {
+    let frames = 6_000usize;
+    let mut toc = [0u8; 100];
+    for (percent, value) in toc.iter_mut().enumerate() {
+        *value = (percent * 256 / 100) as u8;
+    }
+    let mut bytes = xing_frame(frames as u32, &toc);
+    bytes[36..40].copy_from_slice(b"Info");
+    bytes.extend((0..frames).flat_map(|_| silent_frame()));
+    let mut decoder = MpegAudioDecoder::from_source(Box::new(Cursor::new(bytes)), DecoderOptions { gapless: false }).unwrap();
+    for percent in [51, 67, 93] {
+        let reached = decoder.seek_near(frames as u64 * 1152 * percent / 100).unwrap();
+        let end = reached + remaining_frames(&mut decoder);
+        assert!(end.abs_diff(frames as u64 * 1152) <= 3 * 1152, "{end}");
+    }
+}
+
 #[test]
 fn a_near_seek_stays_exact() {
     let bytes: Vec<u8> = (0..3_000).flat_map(|_| silent_frame()).collect();

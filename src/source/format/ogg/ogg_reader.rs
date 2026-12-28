@@ -68,6 +68,11 @@ impl OggReader {
         self.file_len
     }
 
+    /// Les recherches ne dépassent pas `end` : fin d'un maillon dans un fichier chaîné.
+    pub(crate) fn set_end(&mut self, end: u64) {
+        self.file_len = end;
+    }
+
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
         self.chunk = if self.stream { STREAM_READ } else { chunk };
     }

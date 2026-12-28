@@ -77,3 +77,38 @@ fn raw_frames_without_native_header_decode_like_the_original() {
     }
     assert!(checked > 0);
 }
+
+/// FLAC muet : `count` trames de 4096 échantillons, `total` annoncé dans l'en-tête.
+fn silent_flac(count: u32, total: u64) -> Vec<u8> {
+    use crate::decoder::flac::flac_crc::{crc8, crc16};
+    let mut bytes = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+    bytes.extend((44_100u64 << 44 | 1 << 41 | 15 << 36 | total).to_be_bytes());
+    bytes.extend([0; 16]);
+    for number in 0..count {
+        let mut frame = vec![0xFF, 0xF8, 0xC9, 0x18];
+        match number {
+            0..0x80 => frame.push(number as u8),
+            _ => frame.extend([0xC0 | (number >> 6) as u8, 0x80 | (number & 0x3F) as u8]),
+        }
+        frame.push(crc8(&frame));
+        frame.extend([0; 6]);
+        frame.extend(crc16(&frame).to_be_bytes());
+        bytes.extend(frame);
+    }
+    bytes
+}
+
+/// Encodage au fil de l'eau : la longueur, laissée à 0, vient de la dernière trame.
+#[test]
+fn a_streamed_file_gets_its_length_from_its_last_frame() {
+    for (count, total) in [(1, 0), (300, 0), (300, 300 * 4096)] {
+        let mut decoder = FlacDecoder::from_source(Box::new(Cursor::new(silent_flac(count, total)))).unwrap();
+        let expected = u64::from(count) * 4096;
+        assert_eq!(decoder.total_frames(), Some(expected));
+        let mut frames = 0;
+        while let Some(block) = decoder.next_block().unwrap() {
+            frames += block.frames as u64;
+        }
+        assert_eq!(frames, expected);
+    }
+}

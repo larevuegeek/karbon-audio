@@ -385,6 +385,48 @@ fn chained_link_ends_the_stream_cleanly() {
     assert_eq!(collect(decoder.as_mut()).unwrap().len(), 2 * 57_330);
 }
 
+/// Même fichier, sous un autre numéro de série : un second maillon.
+fn with_serial(bytes: &[u8], serial: u32) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    for (start, _) in page_spans(&bytes) {
+        bytes[start + 14..start + 18].copy_from_slice(&serial.to_le_bytes());
+    }
+    fix_crcs(&mut bytes);
+    bytes
+}
+
+/// Fichiers mis bout à bout (radio enregistrée) : tous s'entendent, la durée les compte tous et
+/// un déplacement retombe sur le même son.
+#[test]
+fn chained_files_play_as_one_track() {
+    for (one, frames) in [(STEREO, 57_330), (OPUS_STEREO, 72_000), (OPUS_MONO, 96_000)] {
+        let bytes = [one.to_vec(), with_serial(one, 4321), with_serial(one, 99)].concat();
+        assert_eq!(open(&bytes, true).unwrap().total_frames(), Some(3 * frames));
+        let single = collect(open(one, true).unwrap().as_mut()).unwrap();
+        assert!(collect(open(&bytes, true).unwrap().as_mut()).unwrap() == [&single[..], &single, &single].concat());
+        let targets = [0, 1000, frames - 1, frames, frames + 5000, 2 * frames + 7, 3 * frames, 500];
+        if one == STEREO {
+            check_seeks(&bytes, true, &targets);
+        }
+        // Opus ne converge qu'à une trace près : la place et la longueur de la suite suffisent ici.
+        let mut decoder = open(&bytes, true).unwrap();
+        let channels = u64::from(decoder.spec().channels);
+        for target in targets {
+            assert_eq!(decoder.seek(target).unwrap(), target);
+            assert_eq!(collect(decoder.as_mut()).unwrap().len() as u64, (3 * frames - target) * channels, "suite de {target}");
+        }
+    }
+}
+
+/// Enregistrement arrêté dans les en-têtes du morceau suivant : ce qui précède se lit.
+#[test]
+fn a_chain_cut_in_its_last_headers_keeps_the_rest() {
+    let mut bytes = [STEREO.to_vec(), with_serial(STEREO, 4321)].concat();
+    bytes.truncate(STEREO.len() + 60);
+    let mut decoder = open(&bytes, true).unwrap();
+    assert_eq!(collect(decoder.as_mut()).unwrap().len(), 2 * 57_330);
+}
+
 /// Pages (position, longueur) d'un fichier Ogg bien formé.
 fn page_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();

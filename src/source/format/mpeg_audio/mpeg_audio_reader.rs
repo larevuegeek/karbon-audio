@@ -10,6 +10,7 @@
 //!   le délai et le remplissage de l'encodeur (extension LAME).
 //! Les tags de fin (ID3v1, APEv2, Lyrics3v2) sont ignorés : aucune trame n'y commence.
 
+use super::mpeg_audio_measure::{MpegMeasure, MpegSpan, measure_if_needed};
 use crate::decoder::ReadSeek;
 use crate::decoder::stream_input::STREAM_READ;
 use crate::decoder::mpeg_audio::{
@@ -31,6 +32,8 @@ pub(crate) struct MpegStreamInfo {
     pub(crate) xing_frames: Option<u32>,
     /// Table de 100 positions relatives (Xing), pour une estimation de position.
     pub(crate) xing_toc: Option<[u8; 100]>,
+    /// Marque « Info » : débit constant, la position se calcule mieux que par la table.
+    pub(crate) constant_bitrate: bool,
     pub(crate) xing_bytes: Option<u32>,
     /// Nombre de trames annoncé par l'en-tête VBRI de Fraunhofer.
     pub(crate) vbri_frames: Option<u32>,
@@ -68,6 +71,8 @@ pub(crate) struct MpegAudioReader {
     /// En-tête de la première trame du flux (éventuellement la trame d'information).
     first_header: FrameHeader,
     info: MpegStreamInfo,
+    /// Durée mesurée, quand l'index manque ou se trompe.
+    measure: Option<MpegMeasure>,
     /// Flux en débit libre : longueur de base des trames, en slots.
     free_slots: Option<usize>,
 }
@@ -122,6 +127,7 @@ impl MpegAudioReader {
                 frame_len: 417,
             },
             info: MpegStreamInfo::default(),
+            measure: None,
             free_slots: None,
         };
         reader.reposition(start)?;
@@ -150,12 +156,23 @@ impl MpegAudioReader {
             reader.audio_offset = first.offset;
         }
         let audio_offset = reader.audio_offset;
+        if !stream && reader.free_slots.is_none() {
+            let span = MpegSpan { tag: first.offset, start: audio_offset, end: data_end };
+            reader.measure = measure_if_needed(&mut reader.source, &span, &first.header, &reader.info)?;
+            if reader.measure.is_some() {
+                reader.info = MpegStreamInfo { delay: reader.info.delay, ..MpegStreamInfo::default() };
+            }
+        }
         reader.reposition(audio_offset)?;
         Ok(reader)
     }
 
     pub(crate) fn info(&self) -> &MpegStreamInfo {
         &self.info
+    }
+
+    pub(crate) fn measure(&self) -> Option<&MpegMeasure> {
+        self.measure.as_ref()
     }
 
     pub(crate) fn first_header(&self) -> &FrameHeader {
@@ -582,7 +599,7 @@ pub(crate) fn read_info_tag(data: &[u8], header: &FrameHeader) -> Option<MpegStr
         position: offset + 4,
     };
     let flags = bytes.u32()?;
-    let mut info = MpegStreamInfo::default();
+    let mut info = MpegStreamInfo { constant_bitrate: data[offset..].starts_with(b"Info"), ..MpegStreamInfo::default() };
     if flags & 1 != 0 {
         info.xing_frames = Some(bytes.u32()?);
     }
