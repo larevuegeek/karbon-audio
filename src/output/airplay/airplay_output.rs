@@ -5,6 +5,8 @@ use super::airplay_device::AirplayDevice;
 use super::airplay_failure::AirplayFailure;
 use super::airplay_session::{DisplayRequest, FEED_FRAMES, NowPlaying, SAMPLE_RATE, Session};
 use super::airplay_volume::DeviceVolume;
+use super::airplay2::airplay2_route::Airplay2Route;
+use super::airplay2::{Airplay2Device, Airplay2Report, AirplayEndpoint, AirplayOptions};
 use crate::decoder::{AudioBlock, AudioPlanes, AudioSpec, SampleFormat};
 use crate::output::{AudioOutput, HardwareFormat, HardwareSample, OutputOptions, OutputState};
 use std::io;
@@ -20,6 +22,8 @@ const WRITE_FRAMES: usize = 4096;
 #[derive(Clone)]
 pub struct AirplayTarget {
     device: AirplayDevice,
+    /// AirPlay 2 essayé d'abord.
+    airplay2: Option<Arc<Airplay2Route>>,
     session: Arc<Mutex<Option<Arc<Session>>>>,
     /// Dernière ouverture ratée.
     failure: Arc<Mutex<Option<AirplayFailure>>>,
@@ -29,11 +33,31 @@ pub struct AirplayTarget {
 
 impl AirplayTarget {
     pub fn new(device: AirplayDevice) -> Self {
-        Self { device, session: Arc::new(Mutex::new(None)), failure: Arc::new(Mutex::new(None)), volume: DeviceVolume::default(), outputs: Arc::new(AtomicU64::new(1)) }
+        Self { device, airplay2: None, session: Arc::new(Mutex::new(None)), failure: Arc::new(Mutex::new(None)), volume: DeviceVolume::default(), outputs: Arc::new(AtomicU64::new(1)) }
+    }
+
+    /// Comme `new`, en AirPlay 2 si `options` le permet et que l'appareil l'annonce. S'il refuse
+    /// alors la session ou notre horloge, AirPlay 1 prend le relais quand il l'annonce aussi.
+    pub fn with_options(endpoint: &AirplayEndpoint, options: &AirplayOptions) -> Self {
+        let second = endpoint.airplay2.as_ref().filter(|_| options.airplay2 || endpoint.airplay1.is_none());
+        let shown = second.map(|device| AirplayDevice { id: endpoint.id.clone(), ..device.as_device() }).or_else(|| endpoint.airplay1.clone());
+        let mut target = Self::new(shown.unwrap_or_else(|| Airplay2Device::at(&endpoint.name, endpoint.ip, 0).as_device()));
+        target.airplay2 = second.map(|device| Arc::new(Airplay2Route { device: device.clone(), options: options.clone(), fallback: endpoint.airplay1.clone(), journal: Default::default() }));
+        target
     }
 
     pub fn device(&self) -> &AirplayDevice {
         &self.device
+    }
+
+    /// Déroulé de la dernière connexion AirPlay 2 ; `None` pour un appareil ouvert en AirPlay 1.
+    pub fn airplay2_report(&self) -> Option<Airplay2Report> {
+        self.airplay2.as_ref().map(|route| route.journal.report())
+    }
+
+    /// Vrai si la session ouverte est en AirPlay 2 (faux après un repli).
+    pub fn is_airplay2(&self) -> bool {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|session| session.airplay2)
     }
 
     /// Sortie pour le format `spec` : 44,1 kHz, mono ou stéréo, PCM. Le reste est refusé
@@ -66,7 +90,7 @@ impl AirplayTarget {
             dop: false,
             period_frames: super::airplay_alac::FRAMES_PER_PACKET as u32,
             buffer_frames: session.latency_frames as u32,
-            note: Some(format!("AirPlay — {}", self.device.name)),
+            note: Some(format!("AirPlay{} — {}", if session.airplay2 { " 2" } else { "" }, self.device.name)),
         };
         Ok(Box::new(AirplayOutput { session, id, format, channels: usize::from(spec.channels), bits, state: OutputState::Stopped, written: 0, dither: false, noise: 0x2545_F491 }))
     }
@@ -134,7 +158,10 @@ impl AirplayTarget {
         if let Some(old) = slot.take() {
             old.shutdown();
         }
-        let opened = Session::open(&self.device, &self.volume);
+        let opened = match &self.airplay2 {
+            Some(route) => route.open(&self.volume),
+            None => Session::open(&self.device, &self.volume),
+        };
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = opened.as_ref().err().map(AirplayFailure::of_opening);
         let session = opened?;
         *slot = Some(Arc::clone(&session));

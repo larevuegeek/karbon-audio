@@ -60,7 +60,7 @@ Probing, decoding, tags, metadata, the library scanner and the equalizer (`dsp`)
 | `transcode` | `transcoder`, `encoder` (FLAC, WAV, AAC), `resampler`, DSD → PCM, `streaming` (HTTP) |
 | `output` | `output`: WASAPI, ALSA, CoreAudio, DoP (the only external dependency, `windows-sys`, is Windows-only) |
 | `player` | `player`: queue, gapless, seek, crossfade (enables `output` and `transcode`) |
-| `airplay` | `output::airplay`: AirPlay 1 discovery and output (enables `output`; no new dependency) |
+| `airplay` | `output::airplay`: AirPlay 1 discovery and output, AirPlay 2 (experimental, off by default) (enables `output`; no new dependency) |
 | `serde` (off by default) | `Serialize`/`Deserialize` on public data types: player status, events and queue, tags, metadata, library records |
 | `wma` | WMA v1/v2, Pro, Lossless and Voice decoding (from `karbon-audio-lgpl`, LGPL) |
 | `dts` | DTS decoding: Core, DTS-HD and DTS Express (tables from `karbon-audio-lgpl`, LGPL) |

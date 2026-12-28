@@ -35,8 +35,8 @@ enum OnVolume {
 }
 
 /// Faux appareil AirPlay : RTSP sur TCP, audio sur UDP, trames ALAC relues.
-struct FakeDevice {
-    device: AirplayDevice,
+pub(crate) struct FakeDevice {
+    pub(crate) device: AirplayDevice,
     requests: Arc<Mutex<Vec<Request>>>,
     packets: Arc<Mutex<Vec<Packet>>>,
     stop: Arc<AtomicBool>,
@@ -50,7 +50,7 @@ impl Drop for FakeDevice {
 
 impl FakeDevice {
     /// `hang_up` : la connexion est coupée une fois la session ouverte.
-    fn start(hang_up: bool) -> Self {
+    pub(crate) fn start(hang_up: bool) -> Self {
         Self::with_volume(hang_up, OnVolume::Gives("volume: -15.000000\r\n"))
     }
 
@@ -154,12 +154,12 @@ impl FakeDevice {
         self.methods().iter().filter(|name| *name == method).count()
     }
 
-    fn packet_count(&self) -> usize {
+    pub(crate) fn packet_count(&self) -> usize {
         self.packets.lock().unwrap().len()
     }
 }
 
-fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
         if condition() {
@@ -170,11 +170,11 @@ fn wait_for(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
     condition()
 }
 
-fn spec(channels: u16, format: SampleFormat) -> AudioSpec {
+pub(crate) fn spec(channels: u16, format: SampleFormat) -> AudioSpec {
     AudioSpec { sample_rate: SAMPLE_RATE, channels, format }
 }
 
-fn write_int(output: &mut dyn AudioOutput, planes: &[Vec<i32>]) {
+pub(crate) fn write_int(output: &mut dyn AudioOutput, planes: &[Vec<i32>]) {
     let block = AudioBlock { spec: spec(planes.len() as u16, SampleFormat::Int { bits: 16 }), frames: planes[0].len(), planes: AudioPlanes::Int(planes) };
     let mut offset = 0;
     while offset < block.frames {
@@ -182,7 +182,7 @@ fn write_int(output: &mut dyn AudioOutput, planes: &[Vec<i32>]) {
     }
 }
 
-fn ramp(frames: usize) -> Vec<Vec<i32>> {
+pub(crate) fn ramp(frames: usize) -> Vec<Vec<i32>> {
     let left: Vec<i32> = (0..frames as i32).map(|index| (index * 37 % 60_000) - 30_000).collect();
     let right = left.iter().map(|value| -value - 1).collect();
     vec![left, right]

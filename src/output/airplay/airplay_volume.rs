@@ -62,7 +62,10 @@ pub(crate) fn volume_body(level: f32) -> String {
 /// Volume donné par l'appareil (« volume: -12.5 »).
 pub(crate) fn parse_volume(body: &[u8]) -> Option<f32> {
     let text = std::str::from_utf8(body).ok()?;
-    let decibels: f32 = text.lines().find_map(|line| line.trim().strip_prefix("volume:"))?.trim().parse().ok()?;
+    level_of(text.lines().find_map(|line| line.trim().strip_prefix("volume:"))?.trim().parse().ok()?)
+}
+
+pub(crate) fn level_of(decibels: f32) -> Option<f32> {
     decibels.is_finite().then(|| (decibels / RANGE_DB + 1.0).clamp(0.0, 1.0))
 }
 

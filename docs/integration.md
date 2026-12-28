@@ -458,6 +458,27 @@ target.close();   // changement de sortie : fin de session tout de suite
 - **Cause.** `target.failure()` dit pourquoi l'appareil ne joue pas, de quoi afficher un message traduit : `Unreachable`, `Busy` (pris par un autre émetteur), `PasswordRequired`, `Refused` ou `Lost` (coupé pendant la lecture).
 - **Bit-perfect.** Une source 16 bits stéréo à 44,1 kHz arrive telle quelle ; le reste est converti avec dither si le lecteur l'active.
 
+#### AirPlay 2 (à l'essai, éteint par défaut)
+
+Essayé sur une Apple TV (AppleTV14,1). Même son (ALAC 16 bits 44,1 kHz) et même sortie qu'AirPlay 1, pour les appareils qui n'acceptent plus que la nouvelle version, comme l'Apple TV.
+
+```rust
+let mut options = AirplayOptions { airplay2: true, sender_name: "Mon application".into(), ..AirplayOptions::default() };
+let endpoints = discover_airplay_endpoints(Duration::from_secs(3), &[], &options)?;   // chaque appareil une seule fois
+let target = AirplayTarget::with_options(&endpoints[0], &options);
+
+// `target.failure()` vaut `PairingRequired` : l'appareil veut un code, une seule fois.
+let pairing = AirplayPairing::start(device2)?;                 // le code s'affiche sur l'appareil
+let credentials = pairing.finish(&code_saisi, "Mon application")?;
+garder(credentials.export());                                  // comme un mot de passe
+options.credentials = AirplayCredentials::import(&texte_garde);
+```
+
+- **Repli.** Un appareil présent dans les deux annonces passe en AirPlay 1 s'il refuse la session ou l'horloge AirPlay 2 ; `target.is_airplay2()` dit ce qui joue.
+- **Horloge.** NTP seulement. `ClockRefused` : l'appareil n'accepte que PTP (Shairport Sync, Samsung, Sonos Era), ou le pare-feu bloque ses questions d'horloge (UDP entrant, port choisi à chaque session).
+- **Diagnostic.** `target.airplay2_report()` donne l'étape atteinte et le déroulé, sans clé ni code. `cargo run --release --example airplay2_test` fait tout le parcours.
+- **Absent.** Plusieurs pièces, flux « buffered », haute résolution, mot de passe.
+
 ## Récapitulatif des valeurs par défaut
 
 | Réglage | Défaut |

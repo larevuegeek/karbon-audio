@@ -10,21 +10,22 @@ use super::airplay_crypto::Cipher;
 use super::airplay_device::{AirplayDevice, AirplayDisplay, AirplayEncryption};
 use super::airplay_rtsp::{Rtsp, RtspWorker, transport_param};
 use super::airplay_volume::{DeviceVolume, parse_volume, volume_body};
+use super::airplay2::airplay2_connection::Airplay2Link;
 use crate::util::base64::base64_encode_unpadded;
 use crate::util::system_random::random_u64;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const SAMPLE_RATE: u32 = 44_100;
 /// Latence annoncée dans la synchro ; l'appareil y ajoute la sienne (`Audio-Latency`).
-const DECLARED_LATENCY: u64 = 77_175;
+pub(super) const DECLARED_LATENCY: u64 = 77_175;
 /// Latence propre à l'appareil quand il ne la donne pas.
-const DEFAULT_DEVICE_LATENCY: u64 = 11_025;
+pub(super) const DEFAULT_DEVICE_LATENCY: u64 = 11_025;
 /// Avance d'envoi sur l'horloge : absorbe l'imprécision des réveils (15 ms sous Windows).
 const LEAD: u64 = 4_410;
 /// Échantillons d'avance acceptés de la sortie (trames), au-delà elle attend.
@@ -91,6 +92,7 @@ impl Feed {
 pub(crate) struct Session {
     pub(crate) device: AirplayDevice,
     pub(crate) latency_frames: u64,
+    pub(crate) airplay2: bool,
     feed: Mutex<Feed>,
     /// Réveille la sortie (place libérée, trames entendues) et l'envoi (échantillons déposés).
     pub(crate) changed: Condvar,
@@ -102,10 +104,16 @@ impl Session {
     /// Ouvre la session avec l'appareil et lance l'envoi.
     pub(crate) fn open(device: &AirplayDevice, volume: &DeviceVolume) -> io::Result<Arc<Self>> {
         let (connection, level) = Connection::open(device)?;
+        Self::start(device, connection, level, volume)
+    }
+
+    /// Lance l'envoi sur une connexion prête ; `level` : volume lu sur l'appareil.
+    pub(super) fn start(device: &AirplayDevice, connection: Connection, level: Option<f32>, volume: &DeviceVolume) -> io::Result<Arc<Self>> {
         volume.opened(level);
         let session = Arc::new(Self {
             device: device.clone(),
             latency_frames: connection.latency,
+            airplay2: connection.airplay2.is_some(),
             feed: Mutex::new(Feed {
                 samples: VecDeque::with_capacity(FEED_FRAMES * 2 + FRAMES_PER_PACKET * 2),
                 attached: None,
@@ -152,21 +160,58 @@ impl Session {
 /// Paquets envoyés (numéro, paquet), gardés pour les retransmissions.
 type History = Arc<Mutex<VecDeque<(u16, Vec<u8>)>>>;
 
-struct Connection {
+pub(super) struct Connection {
     /// Requêtes au fil RTSP : l'envoi n'attend que FLUSH et TEARDOWN.
-    rtsp: RtspWorker,
-    audio: UdpSocket,
-    control: Arc<UdpSocket>,
-    control_address: SocketAddr,
-    cipher: Option<Cipher>,
-    ssrc: u32,
-    sequence: u16,
+    pub(super) rtsp: RtspWorker,
+    pub(super) audio: UdpSocket,
+    pub(super) control_address: SocketAddr,
+    pub(super) cipher: Option<Cipher>,
+    pub(super) ssrc: u32,
+    pub(super) sequence: u16,
     /// Horodatage RTP de la prochaine trame à envoyer.
-    head: u64,
+    pub(super) head: u64,
     /// Délai entre l'envoi d'une trame et son écoute.
-    latency: u64,
+    pub(super) latency: u64,
+    /// Présent en AirPlay 2 seulement.
+    pub(super) airplay2: Option<Airplay2Link>,
+    pub(super) channels: Channels,
+}
+
+/// Compteurs d'une connexion, pour les diagnostics.
+#[derive(Debug, Default)]
+pub(super) struct LinkStats {
+    /// Questions d'horloge de l'appareil.
+    pub(super) clock: AtomicU64,
+    pub(super) sent: AtomicU64,
+    pub(super) resent: AtomicU64,
+}
+
+/// Nos ports de contrôle et d'horloge, à l'écoute, et leurs fils.
+pub(super) struct Channels {
+    control: Arc<UdpSocket>,
+    pub(super) control_port: u16,
+    pub(super) timing_port: u16,
     history: History,
+    stats: Arc<LinkStats>,
     _helpers: Helpers,
+}
+
+impl Channels {
+    pub(super) fn open(stats: Arc<LinkStats>) -> io::Result<Self> {
+        let bind = || -> io::Result<UdpSocket> {
+            let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+            socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+            Ok(socket)
+        };
+        let control = Arc::new(bind()?);
+        let timing = bind()?;
+        let (control_port, timing_port) = (control.local_addr()?.port(), timing.local_addr()?.port());
+        let history = Arc::new(Mutex::new(VecDeque::with_capacity(HISTORY)));
+        let mut helpers = Helpers { threads: Vec::new(), stop: Arc::new(AtomicBool::new(false)) };
+        helpers.threads.push(spawn_timing(timing, Arc::clone(&stats), Arc::clone(&helpers.stop))?);
+        helpers.threads.push(spawn_control(Arc::clone(&control), Arc::clone(&history), Arc::clone(&stats), Arc::clone(&helpers.stop))?);
+        Ok(Self { control, control_port, timing_port, history, stats, _helpers: helpers })
+    }
 }
 
 /// Fils d'horloge et de contrôle, arrêtés avec la connexion.
@@ -211,18 +256,8 @@ impl Connection {
         rtsp.request("ANNOUNCE", None, &[], Some(("application/sdp", sdp.as_bytes())))?;
 
         // L'appareil interroge notre horloge dès la configuration : les ports écoutent avant.
-        let bind = || -> io::Result<UdpSocket> {
-            let socket = UdpSocket::bind(("0.0.0.0", 0))?;
-            socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-            Ok(socket)
-        };
-        let control = Arc::new(bind()?);
-        let timing = bind()?;
-        let (control_port, timing_port) = (control.local_addr()?.port(), timing.local_addr()?.port());
-        let history = Arc::new(Mutex::new(VecDeque::with_capacity(HISTORY)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let helpers = Helpers { threads: vec![spawn_timing(timing, Arc::clone(&stop))?, spawn_control(Arc::clone(&control), Arc::clone(&history), Arc::clone(&stop))?], stop };
-
+        let channels = Channels::open(Arc::default())?;
+        let (control_port, timing_port) = (channels.control_port, channels.timing_port);
         let transport = format!("RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={control_port};timing_port={timing_port}");
         let setup = rtsp.request("SETUP", None, &[("Transport", transport)], None)?;
         let session = setup.header("Session").map(|value| value.split(';').next().unwrap_or(value).trim().to_string());
@@ -241,19 +276,7 @@ impl Connection {
         let record = rtsp.request("RECORD", None, &[("Range", "npt=0-".into()), ("RTP-Info", rtp_info)], None)?;
         let device_latency = record.header("Audio-Latency").and_then(|value| value.parse().ok()).unwrap_or(DEFAULT_DEVICE_LATENCY);
 
-        Ok(Self {
-            rtsp: RtspWorker::spawn(rtsp)?,
-            audio,
-            control,
-            control_address: SocketAddr::new(device.ip.into(), remote_control),
-            cipher,
-            ssrc: (random >> 32) as u32,
-            sequence,
-            head,
-            latency: DECLARED_LATENCY + device_latency,
-            history,
-            _helpers: helpers,
-        })
+        Ok(Self { rtsp: RtspWorker::spawn(rtsp)?, audio, control_address: SocketAddr::new(device.ip.into(), remote_control), cipher, ssrc: (random >> 32) as u32, sequence, head, latency: DECLARED_LATENCY + device_latency, airplay2: None, channels })
     }
 
     /// Volume actuel de l'appareil ; `None` s'il refuse de le donner, erreur s'il ne répond pas.
@@ -283,22 +306,34 @@ impl Connection {
     }
 
     fn keepalive(&self) {
-        self.rtsp.send("OPTIONS", "keepalive", Vec::new(), None, true);
+        match self.airplay2 {
+            Some(_) => self.rtsp.send_feedback(),
+            None => self.rtsp.send("OPTIONS", "keepalive", Vec::new(), None, true),
+        }
+    }
+
+    fn keepalive_interval(&self) -> Duration {
+        if self.airplay2.is_some() { Airplay2Link::FEEDBACK } else { KEEPALIVE }
     }
 
     fn teardown(&self) {
-        let _ = self.rtsp.call("TEARDOWN", Vec::new(), None, RTSP_WAIT);
+        let body = self.airplay2.as_ref().map(|_| Airplay2Link::TEARDOWN_BODY);
+        let _ = self.rtsp.call("TEARDOWN", Vec::new(), body, RTSP_WAIT);
     }
 
     /// Paquet de synchro : la trame `now_ts` correspond à notre horloge actuelle.
     fn sync(&self, now_ts: u64, first: bool) {
-        let _ = self.control.send_to(&sync_packet(now_ts, ntp_now(), first), self.control_address);
+        let _ = self.channels.control.send_to(&sync_packet(now_ts, ntp_now(), first), self.control_address);
     }
 
     fn send(&mut self, payload: &[u8], marker: bool) {
-        let packet = audio_packet(self.sequence, self.head as u32, self.ssrc, marker, payload);
+        let mut packet = audio_packet(self.sequence, self.head as u32, self.ssrc, marker, payload);
+        if let Some(link) = &mut self.airplay2 {
+            link.seal(&mut packet);
+        }
         let _ = self.audio.send(&packet);
-        let mut history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+        self.channels.stats.sent.fetch_add(1, Ordering::Relaxed);
+        let mut history = self.channels.history.lock().unwrap_or_else(PoisonError::into_inner);
         if history.len() >= HISTORY {
             history.pop_front();
         }
@@ -395,7 +430,7 @@ impl Streamer {
             self.connection.sync(self.now_ts(now), false);
             self.last_sync = now;
         }
-        if now.duration_since(self.last_keepalive) >= KEEPALIVE {
+        if now.duration_since(self.last_keepalive) >= self.connection.keepalive_interval() {
             self.connection.keepalive();
             self.last_keepalive = now;
         }
@@ -629,7 +664,7 @@ fn ntp_now() -> [u8; 8] {
 }
 
 /// Répond aux questions d'horloge de l'appareil.
-fn spawn_timing(socket: UdpSocket, stop: Arc<AtomicBool>) -> io::Result<JoinHandle<()>> {
+fn spawn_timing(socket: UdpSocket, stats: Arc<LinkStats>, stop: Arc<AtomicBool>) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name("karbon-airplay-timing".into()).spawn(move || {
         let mut buffer = [0u8; 128];
         while !stop.load(Ordering::Acquire) {
@@ -645,12 +680,13 @@ fn spawn_timing(socket: UdpSocket, stop: Arc<AtomicBool>) -> io::Result<JoinHand
             reply[16..24].copy_from_slice(&ntp_now());
             reply[24..32].copy_from_slice(&ntp_now());
             let _ = socket.send_to(&reply, from);
+            stats.clock.fetch_add(1, Ordering::Relaxed);
         }
     })
 }
 
 /// Renvoie les paquets perdus que l'appareil réclame.
-fn spawn_control(socket: Arc<UdpSocket>, history: History, stop: Arc<AtomicBool>) -> io::Result<JoinHandle<()>> {
+fn spawn_control(socket: Arc<UdpSocket>, history: History, stats: Arc<LinkStats>, stop: Arc<AtomicBool>) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new().name("karbon-airplay-control".into()).spawn(move || {
         let mut buffer = [0u8; 128];
         while !stop.load(Ordering::Acquire) {
@@ -668,6 +704,7 @@ fn spawn_control(socket: Arc<UdpSocket>, history: History, stop: Arc<AtomicBool>
                     resend.extend_from_slice(&[0x80, 0xD6, 0x00, 0x01]);
                     resend.extend_from_slice(packet);
                     let _ = socket.send_to(&resend, from);
+                    stats.resent.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -676,4 +713,4 @@ fn spawn_control(socket: Arc<UdpSocket>, history: History, stop: Arc<AtomicBool>
 
 #[cfg(test)]
 #[path = "airplay_session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
