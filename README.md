@@ -8,7 +8,7 @@ Pure Rust hi-fi audio engine: format probing, decoding, tag reading and writing,
 
 | Family | Decoded |
 |---|---|
-| Lossless | FLAC (native, raw, Ogg, MP4, CAF, Matroska), ALAC (MP4, CAF, Matroska), APE (Monkey's Audio), WavPack (lossless and hybrid, native and Matroska), TTA (native and Matroska), WMA Lossless, WAV/RF64/Wave64/AIFF/AIFC/AU PCM, G.711 A-law/µ-law |
+| Lossless | FLAC (native, raw, Ogg, MP4, CAF, Matroska), ALAC (MP4, CAF, Matroska), APE (Monkey's Audio), WavPack (lossless and hybrid, native and Matroska), TTA (native and Matroska), WMA Lossless, **Dolby TrueHD** and MLP (Matroska), WAV/RF64/Wave64/AIFF/AIFC/AU PCM, G.711 A-law/µ-law |
 | Lossy | MP1/MP2/MP3, Musepack SV7/SV8, AAC-LC, HE-AAC v1/v2 (SBR, PS), raw ADTS/ADIF, Vorbis/Opus/AAC/AC-3/DTS/MP3 in Matroska/WebM, AAC/AC-3/MP3 in CAF, Vorbis, Opus (SILK, CELT, hybrid, FEC), Speex (narrowband to ultra-wideband, intensity stereo), AMR-NB and AMR-WB (.amr, .awb, 3GP), WMA v1/v2/Pro/Voice, IMA and Microsoft ADPCM in WAV (bit-exact with the Windows codecs) |
 | Surround | AC-3, E-AC-3 (also SPDIF in WAV and MP4), DTS Core, XCh, XXCh, X96, XBR, **DTS-HD Master Audio (XLL, bit-exact)**, DTS:X core layers, DTS Express (LBR), DTS-CD hidden in WAV |
 | DSD | DSF, DFF, **DST** (compressed DFF), **SACD ISO** (stereo and multichannel areas), WavPack DSD |

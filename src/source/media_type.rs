@@ -100,6 +100,8 @@ fn codec_label(codec: AudioCodec) -> &'static str {
         AudioCodec::Dts => "DTS",
         AudioCodec::Ac3 => "AC-3",
         AudioCodec::Eac3 => "E-AC-3",
+        AudioCodec::TrueHd => "TrueHD",
+        AudioCodec::Mlp => "MLP",
         AudioCodec::Unknown => "?",
     }
 }

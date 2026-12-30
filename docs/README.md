@@ -30,7 +30,7 @@ Les associations ci-dessous orientent la lecture ; elles ne constituent pas une 
 | Sun/NeXT AU | `.au`, `.snd` | [PCM](codecs/pcm.md), G.711 | `Au` |
 | MPEG-4 / famille ISO BMFF, 3GP | `.m4a`, `.m4b`, `.mp4`, `.3gp` | [AAC](codecs/aac.md), [ALAC](codecs/alac.md), [AMR](codecs/amr.md), selon la piste | `Mpeg4` |
 | Apple CAF | `.caf` | [PCM](codecs/pcm.md), [ALAC](codecs/alac.md), [AAC](codecs/aac.md), FLAC, AC-3, MP3, selon `desc` | `Caf` |
-| Matroska / WebM | `.mka`, `.mkv`, `.webm`, `.weba` | [Opus](codecs/opus.md), [Vorbis](codecs/vorbis.md), [FLAC](codecs/flac.md), [AAC](codecs/aac.md), AC-3, DTS, MP3, PCM, [WavPack](codecs/wavpack.md), [TTA](codecs/tta.md), selon `CodecID` | `Matroska` |
+| Matroska / WebM | `.mka`, `.mkv`, `.webm`, `.weba` | [Opus](codecs/opus.md), [Vorbis](codecs/vorbis.md), [FLAC](codecs/flac.md), [AAC](codecs/aac.md), AC-3, DTS, [TrueHD et MLP](codecs/truehd.md), MP3, PCM, [WavPack](codecs/wavpack.md), [TTA](codecs/tta.md), selon `CodecID` | `Matroska` |
 | Ogg | `.ogg`, `.oga`, `.opus`, `.spx` | [Vorbis](codecs/vorbis.md), [Opus](codecs/opus.md), [FLAC](codecs/flac.md), [Speex](codecs/speex.md) | `Ogg` |
 | ASF | `.asf`, `.wma` | [WMA](codecs/wma.md), selon le flux | `Asf` |
 | DSF | `.dsf` | [DSD](codecs/dsd.md) | `Dsf` |

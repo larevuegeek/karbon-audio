@@ -28,6 +28,7 @@ pub(crate) mod pcm;
 pub(crate) mod sacd;
 pub(crate) mod speex;
 pub(crate) mod stream_input;
+pub(crate) mod truehd;
 pub(crate) mod tta;
 pub(crate) mod vorbis;
 pub(crate) mod wavpack;

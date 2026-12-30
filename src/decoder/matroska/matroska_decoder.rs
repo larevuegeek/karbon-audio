@@ -175,6 +175,15 @@ impl AudioDecoder for MatroskaDecoder {
         self.skip_until = raw;
         Ok(target)
     }
+
+    fn select_stereo(&mut self) -> bool {
+        let selected = self.decoder.select_stereo();
+        self.spec = self.decoder.spec();
+        let channels = usize::from(self.spec.channels);
+        self.trimmed_int.resize_with(channels, Vec::new);
+        self.trimmed_float.resize_with(channels, Vec::new);
+        selected
+    }
 }
 
 impl MatroskaDecoder {

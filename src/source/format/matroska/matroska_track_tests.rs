@@ -17,7 +17,9 @@ fn maps_codec_identifiers_to_probe_codecs() {
         ("A_PCM/INT/BIG", AudioCodec::Pcm),
         ("A_WAVPACK4", AudioCodec::WavPack),
         ("A_TTA1", AudioCodec::Tta),
-        ("A_TRUEHD", AudioCodec::Unknown),
+        ("A_TRUEHD", AudioCodec::TrueHd),
+        ("A_MLP", AudioCodec::Mlp),
+        ("A_MS/ACM", AudioCodec::Unknown),
     ] {
         let mut probe = MatroskaTrack {
             number: 1,
@@ -73,12 +75,12 @@ fn reads_pcm_encodings_like_ffmpeg() {
 #[test]
 fn prefers_a_decodable_audio_track_and_refuses_encrypted_ones() {
     let video = element(0xAE, &[uint(0xD7, 1), uint(0x83, 1), element(0x86, b"V_VP9")].concat());
-    let truehd = audio_track("A_TRUEHD", &[], 48_000.0, 6, 0, &[]);
+    let acm = audio_track("A_MS/ACM", &[], 48_000.0, 6, 0, &[]);
     let mut flac_private = b"fLaC".to_vec();
     flac_private.extend([0x80, 0, 0, 34]);
     flac_private.extend([0; 34]);
     let flac = audio_track("A_FLAC", &flac_private, 48_000.0, 2, 16, &[]);
-    let chosen = read_audio_track(&[video, truehd, flac].concat()).unwrap();
+    let chosen = read_audio_track(&[video, acm, flac].concat()).unwrap();
     assert_eq!(chosen.codec, MatroskaCodec::Flac { stream_info: vec![0; 34] });
 
     let encryption = element(0x6D80, &element(0x6240, &uint(0x5033, 1)));

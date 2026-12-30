@@ -47,5 +47,9 @@ pub enum AudioCodec {
     Dts,
     Ac3,
     Eac3,
+    /// Dolby TrueHD, avec ou sans objets Atmos (ignorés).
+    TrueHd,
+    /// Meridian Lossless Packing (DVD-Audio), dont TrueHD est issu.
+    Mlp,
     Unknown,
 }

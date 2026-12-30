@@ -88,7 +88,7 @@ fn comparison_options(codec: AudioCodec) -> DecoderOptions {
 }
 
 fn is_lossless(codec: AudioCodec) -> bool {
-    matches!(codec, AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Pcm | AudioCodec::G711Alaw | AudioCodec::G711Mulaw | AudioCodec::Ape | AudioCodec::WavPack | AudioCodec::Tta | AudioCodec::Dst)
+    matches!(codec, AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Pcm | AudioCodec::G711Alaw | AudioCodec::G711Mulaw | AudioCodec::Ape | AudioCodec::WavPack | AudioCodec::Tta | AudioCodec::TrueHd | AudioCodec::Mlp | AudioCodec::Dst)
 }
 
 /// Options de décodage FFmpeg alignées sur nos choix : AC-3 / E-AC-3 sans compression

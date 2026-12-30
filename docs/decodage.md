@@ -50,6 +50,7 @@ fichier ─► sonde (format + codec) ─► open_audio_decoder ─► AudioDeco
 | Monkey's Audio (APE 3.80 à 3.99, tous niveaux, 8 à 32 bits) | `decoder/ape/ape_header.rs` | `decoder/ape/` | Int, bit-perfect (CRC de trame, MD5) |
 | WavPack 4 et 5 (`.wv`, Matroska `A_WAVPACK4`) : sans perte et hybride, 8 à 32 bits, flottant, mono à multicanal, DSD (modes brut, fast, high) | `source/format/wavpack/` | `decoder/wavpack/` | Int bit-perfect, Float, Dsd (somme de contrôle de chaque bloc) |
 | TTA 1 (`.tta`, Matroska `A_TTA1`) : 8, 16 et 24 bits, mono à multicanal | `source/format/tta/` | `decoder/tta/` | Int, bit-perfect (CRC-32 de trame) |
+| Dolby TrueHD et MLP (Matroska `A_TRUEHD`, `A_MLP`) : mono au 7.1, 44,1 à 192 kHz ; objets Atmos ignorés | `source/format/matroska/` | `decoder/truehd/` | Int 24 bits, bit-perfect (CRC, parité) ; mixage stéréo du flux au choix (`select_stereo`) |
 | AMR-NB et AMR-WB (`.amr`, `.awb`, MPEG-4 / 3GP `samr`, `sawb`) : tous les débits, bruit de confort, trames de réinitialisation | `source/format/amr/`, `source/format/mpeg4/` | `decoder/amr/` (portage d'opencore-amr, Apache 2.0) | Int 16 bits, identique à opencore |
 | Musepack SV7 et SV8 (`.mpc`), mono et stéréo, sans blanc | `source/format/musepack/` | `decoder/musepack/` (portage de libmpcdec, BSD) | Float |
 | AC-3 et E-AC-3 bruts, en WAVE (0x2000, rafales SPDIF) et en MPEG-4 (`ac-3`/`ec-3`) | `decoder/ac3/ac3_stream_reader.rs`, `ac3_wave.rs` | `decoder/ac3/` | Float, jusqu'au 7.1 |

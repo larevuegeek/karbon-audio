@@ -1,5 +1,5 @@
 //! Choix du décodeur de paquets d'une piste Matroska, d'après sa configuration et, si le
-//! conteneur n'en porte pas (AC-3, MP3, WavPack) ou pour l'AAC (SBR implicite), sa première
+//! conteneur n'en porte pas (AC-3, MP3, WavPack, TrueHD) ou pour l'AAC (SBR implicite), sa première
 //! trame.
 
 use crate::decoder::aac::AacDecoder;
@@ -11,6 +11,7 @@ use crate::decoder::flac::FlacPacketDecoder;
 use crate::decoder::mpeg_audio::{FrameHeader, MpegFrameDecoder};
 use crate::decoder::opus::{OpusDecoder, OpusHeader};
 use crate::decoder::pcm::PcmPacketDecoder;
+use crate::decoder::truehd::{MAX_SYNC_INTERVAL, TrueHdPacketDecoder};
 use crate::decoder::tta::{TtaPacketDecoder, samples_from_duration};
 use crate::decoder::vorbis::VorbisDecoder;
 use crate::decoder::wavpack::WavPackPacketDecoder;
@@ -18,6 +19,17 @@ use crate::decoder::{DecoderOptions, PacketDecoder, invalid_data, unsupported};
 use crate::source::format::matroska::{MatroskaCodec, MatroskaReader};
 use crate::source::format::tta::TtaStream;
 use std::io;
+
+/// Les `count` premiers paquets de la piste, au plus ; la lecture revient au début.
+fn first_packets(reader: &mut MatroskaReader, count: usize) -> io::Result<Vec<Vec<u8>>> {
+    let mut packets = Vec::new();
+    while packets.len() < count {
+        let Some(packet) = reader.next_packet()? else { break };
+        packets.push(packet.data.to_vec());
+    }
+    reader.rewind()?;
+    Ok(packets)
+}
 
 /// Décodeur de la piste et échantillons à décoder avant une position cherchée pour que le
 /// décodeur converge (recouvrement MDCT, réservoir MP3, pré-roulage Opus de 80 ms).
@@ -61,15 +73,17 @@ pub(super) fn open_packet_decoder(
     #[cfg(feature = "dts")]
     if track.codec == MatroskaCodec::Dts {
         // Disposition d'après les premiers paquets (l'XLL peut n'apparaître qu'après le Core).
-        let mut packets = Vec::new();
-        while packets.len() < 16 {
-            let Some(packet) = reader.next_packet()? else { break };
-            packets.push(packet.data.to_vec());
-        }
-        reader.rewind()?;
+        let packets = first_packets(reader, 16)?;
         let decoder = DtsPacketDecoder::new(packets.iter().map(Vec::as_slice))?;
         // Bancs QMF et prédiction : 8192 échantillons, comme le décodeur de flux brut.
         return Ok((Box::new(decoder), 8192));
+    }
+    if track.codec == MatroskaCodec::TrueHd {
+        // Disposition d'après la première synchronisation majeure, même si le flux a été coupé.
+        let packets = first_packets(reader, 2 * MAX_SYNC_INTERVAL)?;
+        let decoder = TrueHdPacketDecoder::new(packets.iter().map(Vec::as_slice))?;
+        let interval = MAX_SYNC_INTERVAL as u64 * decoder.unit_frames();
+        return Ok((Box::new(decoder), interval));
     }
     let rate = track.sample_rate;
     Ok(match &track.codec {
@@ -97,7 +111,7 @@ pub(super) fn open_packet_decoder(
             let stream = TtaStream { channels: track.channels, bits: *bits, sample_rate: rate, total_samples };
             (Box::new(TtaPacketDecoder::new(stream)?), 0)
         }
-        MatroskaCodec::Aac { .. } | MatroskaCodec::Dts => unreachable!("traité avec les premières trames"),
+        MatroskaCodec::Aac { .. } | MatroskaCodec::Dts | MatroskaCodec::TrueHd => unreachable!("traité avec les premières trames"),
         MatroskaCodec::Other => return Err(unsupported("Codec Matroska non pris en charge")),
     })
 }

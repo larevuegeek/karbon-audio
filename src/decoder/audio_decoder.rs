@@ -108,6 +108,14 @@ pub trait AudioDecoder: Send {
         self.seek(frame)
     }
 
+    /// Demande le mixage stéréo que l'encodeur a prévu, si le flux en porte un distinct du
+    /// multicanal (TrueHD, MLP) : bien moins de calcul qu'un décodage complet réduit ensuite.
+    /// À appeler avant le premier bloc. Vrai s'il est choisi : `spec` a alors changé. Sinon rien
+    /// ne change, et une réduction reste à faire (`dsp::DownmixedDecoder`).
+    fn select_stereo(&mut self) -> bool {
+        false
+    }
+
     /// Tags portés par le flux lui-même, qui changent en cours de lecture (radio Ogg
     /// chaînée : un maillon par morceau). Rendus une seule fois, juste après le premier bloc
     /// qu'ils concernent ; `None` sinon.
@@ -129,6 +137,11 @@ pub(crate) trait PacketDecoder: Send {
     /// Retour au premier paquet du flux : état d'un décodeur neuf (par défaut `reset`).
     fn restart(&mut self) {
         self.reset();
+    }
+
+    /// Passe au mixage stéréo porté par le flux (voir `AudioDecoder::select_stereo`).
+    fn select_stereo(&mut self) -> bool {
+        false
     }
 
     /// Paquet perdu ou illisible de `frames` échantillons (0 : durée du dernier paquet) :

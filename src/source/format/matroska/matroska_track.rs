@@ -50,6 +50,8 @@ pub(crate) enum MatroskaCodec {
     Ac3 { eac3: bool },
     /// Disposition lue dans les premiers paquets (Core, XLL, LBR…).
     Dts,
+    /// TrueHD ou MLP : disposition lue dans la première synchronisation majeure.
+    TrueHd,
     MpegAudio,
     Pcm { encoding: PcmEncoding },
     /// Version du format des blocs (`CodecPrivate`, 2 octets).
@@ -90,6 +92,8 @@ impl MatroskaTrack {
             "A_MPEG/L3" => AudioCodec::Mp3,
             "A_WAVPACK4" => AudioCodec::WavPack,
             "A_TTA1" => AudioCodec::Tta,
+            "A_TRUEHD" => AudioCodec::TrueHd,
+            "A_MLP" => AudioCodec::Mlp,
             _ if id == "A_AAC" || id.starts_with("A_AAC/") => AudioCodec::Aac,
             _ if id == "A_AC3" || id.starts_with("A_AC3/") => AudioCodec::Ac3,
             _ if id == "A_DTS" || id.starts_with("A_DTS/") => AudioCodec::Dts,
@@ -177,6 +181,7 @@ fn codec_config(
         }
         "A_ALAC" => MatroskaCodec::Alac { cookie: private.to_vec() },
         "A_EAC3" => MatroskaCodec::Ac3 { eac3: true },
+        "A_TRUEHD" | "A_MLP" => MatroskaCodec::TrueHd,
         "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => MatroskaCodec::MpegAudio,
         "A_TTA1" => MatroskaCodec::Tta { bits: u16::try_from(bit_depth).unwrap_or(0) },
         "A_WAVPACK4" => MatroskaCodec::WavPack {

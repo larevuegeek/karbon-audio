@@ -123,7 +123,7 @@ pub(crate) fn open_analysed_decoder(
             AudioFileFormat::Matroska,
             AudioCodec::Opus | AudioCodec::Vorbis | AudioCodec::Flac | AudioCodec::Aac | AudioCodec::Alac
             | AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts | AudioCodec::Mp1 | AudioCodec::Mp2 | AudioCodec::Mp3
-            | AudioCodec::Pcm | AudioCodec::WavPack | AudioCodec::Tta,
+            | AudioCodec::Pcm | AudioCodec::WavPack | AudioCodec::Tta | AudioCodec::TrueHd | AudioCodec::Mlp,
         ) => Ok(Box::new(MatroskaDecoder::from_source(source, options)?)),
         (AudioFileFormat::Wave, AudioCodec::Ac3 | AudioCodec::Eac3) => Ok(Box::new(Ac3Decoder::from_wave(source)?)),
         (AudioFileFormat::Ac3, AudioCodec::Ac3) | (AudioFileFormat::Eac3, AudioCodec::Eac3) => {

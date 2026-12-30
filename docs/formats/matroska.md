@@ -45,12 +45,13 @@ Un bloc commence par le numéro de piste (vint), un horodatage relatif au cluste
 | `A_ALAC` | cookie ALAC | ALAC |
 | `A_AC3`, `A_EAC3` | — (configuration lue dans la première trame) | AC-3, E-AC-3 |
 | `A_DTS`, `A_DTS/LOSSLESS`… | — (disposition lue dans les premiers paquets) | DTS Core, XLL, LBR… |
+| `A_TRUEHD`, `A_MLP` | — (disposition lue dans la première synchronisation majeure) | [TrueHD, MLP](../codecs/truehd.md) ; un paquet = une unité de 1/1200 s |
 | `A_MPEG/L1`, `L2`, `L3` | — | MP1, MP2, MP3 |
 | `A_PCM/INT/LIT`, `A_PCM/INT/BIG`, `A_PCM/FLOAT/IEEE` | — | PCM ; l'entier 8 bits est non signé (comme FFmpeg) |
 | `A_WAVPACK4` | version des blocs (2 octets) | [WavPack](../codecs/wavpack.md) ; en-têtes de blocs réduits, reconstitués avant décodage |
 | `A_TTA1` | — (canaux, profondeur et fréquence de la piste ; durée du segment) | [TTA](../codecs/tta.md) |
 
-Non décodés : `A_TRUEHD`, `A_MS/ACM`. La première piste audio active dont le codec est décodé est retenue. Les pistes chiffrées et la compression zlib/bzip2/LZO (rarissime en audio) sont refusées.
+Non décodé : `A_MS/ACM`. La première piste audio active dont le codec est décodé est retenue. Les pistes chiffrées et la compression zlib/bzip2/LZO (rarissime en audio) sont refusées.
 
 ## Lecture dans le moteur
 
